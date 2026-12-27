@@ -1,6 +1,6 @@
-# grove-blood
+# bloodwood
 
-An experimental port of [Grove](https://github.com/nicksenap/grove) (`gw`, the Git worktree workspace
+A grove with red sap: an experimental port of [Grove](https://github.com/nicksenap/grove) (`gw`, the Git worktree workspace
 orchestrator) from Go to [Blood](https://github.com/anomalyco/blood).
 
 **Use the Go version for real work.** Blood is pre-alpha and changes without backward compatibility.
@@ -19,7 +19,7 @@ blood build -o build/gw
 To use it beside the Go `gw`, as `gwb`, add this to `~/.zshrc` with the path to your checkout:
 
 ```sh
-eval "$(~/dev/grove-blood/build/gw shell-init | sed -e 's/^gw()/gwb()/' -e 's|command gw|command ~/dev/grove-blood/build/gw|')"
+eval "$(~/dev/bloodwood/build/gw shell-init | sed -e 's/^gw()/gwb()/' -e 's|command gw|command ~/dev/bloodwood/build/gw|')"
 ```
 
 ## How it is checked
