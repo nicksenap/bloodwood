@@ -194,9 +194,7 @@ def broken(w):
 
 stories = [lifecycle, cloning, rollback, tracking, syncing, hooks, pruning, settings, menus, broken]
 only = sys.argv[3:]
-bad = total = expected = 0
-# The Go gw never sees the alphabetically last branch: trimming git's output eats that line's fields.
-known = {"prune branches", "prune branches -j --gone", "prune branches --gone --fetch --yes", "disk after prune branches"}
+bad = total = 0
 for story in stories:
     if only and story.__name__ not in only: continue
     logs = []
@@ -206,7 +204,6 @@ for story in stories:
     for (name, a), (_, b) in zip(*logs):
         total += 1
         if a == b: continue
-        if name in known: expected += 1; continue
         diffs += 1; print(f"\nDIFF {story.__name__}: {name}")
         if isinstance(a, dict):
             for k in a:
@@ -214,5 +211,5 @@ for story in stories:
         else: print(f"    go    {a!r}\n    blood {b!r}")
     if len(logs[0]) != len(logs[1]): diffs += 1; print(f"DIFF {story.__name__}: different number of steps")
     bad += diffs; print(f"{story.__name__}: {len(logs[0]) - diffs}/{len(logs[0])} steps identical", flush=True)
-print(f"\n{total - bad - expected}/{total} steps identical, {expected} differ because of a known Go bug")
+print(f"\n{total - bad}/{total} steps identical")
 shutil.rmtree(base); sys.exit(bad > 0)

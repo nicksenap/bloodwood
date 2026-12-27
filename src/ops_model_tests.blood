@@ -1,0 +1,272 @@
+/// A model of how `create`, `delete`, `rename` and `doctor --fix` in `ops.blood` share the state
+/// file, the workspace directories and `.trash`. Two processes run any number of commands, git and
+/// disk steps may fail, and a process may die before any step. Every reachable state is checked.
+///
+/// It checks the design, not the code: when the order of steps in `ops.blood` changes, change it here.
+/// It has two workspace names and creates at most two workspaces. Repos, branches and hooks are left out.
+namespace gw.ops_model
+
+/// Where a process is: the step it does next. All but the first step of a command, `DeleteUnlink`
+/// and the last three of doctor hold the lock. `id` is a workspace's identity, as `created_at` is; 0 is none.
+@derive(Eq, Hash, Copy, Show)
+priv enum Pc {
+    Idle,
+    Create { n: u64 },
+    CreateDir { n: u64, seen: [u64; 2] },
+    CreateSave { n: u64, id: u64, seen: [u64; 2] },
+    Delete { n: u64, id: u64 },
+    DeleteMove { n: u64, id: u64 },
+    DeletePrune { n: u64, id: u64, moved: u64 },
+    DeleteSave { n: u64, id: u64, moved: u64 },
+    DeleteRestore { n: u64, moved: u64 },
+    DeleteUnlink { moved: u64 },
+    Rename { n: u64 },
+    RenameSave { n: u64, id: u64 },
+    RenameMove { n: u64, id: u64 },
+    RenameRevert { n: u64, id: u64 },
+    Doctor,
+    DoctorFix,
+    DoctorLoad,
+    DoctorList { seen: [u64; 2] },
+    DoctorUnlink { doomed: [bool; 3] },
+}
+
+@derive(Eq, Hash, Copy)
+priv struct World {
+    /// The process holding the lock, plus one.
+    lock: u64 = 0
+    /// By name: the workspace recorded in `state.json`, and the one whose files are in that directory.
+    recorded: [u64; 2] = [0, 0]
+    dir: [u64; 2] = [0, 0]
+    /// By id: the name it had when moved to `.trash`, plus one.
+    trash: [u64; 3] = [0, 0, 0]
+    /// By id: created, and nobody has asked for it to go.
+    wanted: [bool; 3] = [false, false, false]
+    made: u64 = 0
+    at: [Pc; 2] = [.Idle, .Idle]
+}
+
+@derive(Eq, Copy, Show)
+priv enum Act {
+    Start { p: u64, first: Pc },
+    Step { p: u64 },
+    Fail { p: u64 },
+    Crash { p: u64 },
+    /// The user removes a workspace directory without `gw`.
+    RemoveByHand { n: u64 },
+}
+
+@derive(Copy)
+priv struct Design {
+    crashes: bool = true
+    // Safeguards the code has. Turning one off must break the model.
+    locks: bool = true
+    delete_rechecks: bool = true
+    doctor_spares_trash: bool = true
+    // Safeguards the code lacks.
+    /// `rename` refuses a workspace whose directory is missing.
+    rename_needs_dir: bool = false
+    /// `doctor` picks the trash to unlink while it holds the lock.
+    sweep_locked: bool = false
+    /// `doctor` keeps a record whose files are still in another directory.
+    doctor_spares_moved: bool = false
+}
+
+priv fn trashed(w: World, n: u64) -> bool { w.trash[1] == n + 1 || w.trash[2] == n + 1 }
+priv fn on_disk(w: World, id: u64) -> bool { w.dir[0] == id || w.dir[1] == id }
+
+/// The trash that belongs to no workspace in `seen`.
+priv fn leftover(w: World, seen: [u64; 2]) -> [bool; 3] {
+    let out = [false, false, false]
+    for id in 1..3 { out[id] = w.trash[id] > 0 && seen[w.trash[id] - 1] == 0 }
+    out
+}
+
+/// Takes the lock for `p`, or says it is busy.
+priv fn take(d: Design, mut w: World, p: u64) -> bool {
+    if !d.locks { return true }
+    if w.lock != 0 { return false }
+    w.lock = p + 1
+    true
+}
+
+/// Ends the locked part of `p`'s command, which goes on to `next`.
+priv fn leave(mut w: World, p: u64, next: Pc) {
+    if w.lock == p + 1 { w.lock = 0 }
+    w.at[p] = next
+}
+
+/// The next step of `p` going well.
+priv fn advance(d: Design, s: World, p: u64) -> Option<World> {
+    let w = s
+    match s.at[p] {
+        .Idle => return .None,
+        .Create { n } => {
+            if !take(d, mut w, p) { return .None }
+            if w.recorded[n] != 0 { leave(mut w, p, .Idle) } else { w.at[p] = .CreateDir { n, seen: w.recorded } }
+        },
+        .CreateDir { n, seen } => {
+            if w.dir[n] != 0 || w.made == 2 { leave(mut w, p, .Idle) } else {
+                w.made += 1
+                w.dir[n] = w.made
+                w.at[p] = .CreateSave { n, id: w.made, seen }
+            }
+        },
+        .CreateSave { n, id, seen } => {
+            w.recorded = seen
+            w.recorded[n] = id
+            w.wanted[id] = w.dir[n] == id
+            leave(mut w, p, .Idle)
+        },
+        .Delete { n, id } => {
+            if !take(d, mut w, p) { return .None }
+            if w.recorded[n] == 0 || (d.delete_rechecks && w.recorded[n] != id) { leave(mut w, p, .Idle) } else { w.at[p] = .DeleteMove { n, id } }
+        },
+        .DeleteMove { n, id } => {
+            let moved = w.dir[n]
+            if moved != 0 { w.trash[moved] = n + 1; w.dir[n] = 0 }
+            w.at[p] = .DeletePrune { n, id, moved }
+        },
+        .DeletePrune { n, id, moved } => w.at[p] = .DeleteSave { n, id, moved },
+        .DeleteSave { n, id, moved } => {
+            w.recorded[n] = 0
+            w.wanted[id] = false
+            leave(mut w, p, if moved == 0 { .Idle } else { .DeleteUnlink { moved } })
+        },
+        .DeleteRestore { n, moved } => {
+            if w.trash[moved] != 0 && w.dir[n] == 0 { w.trash[moved] = 0; w.dir[n] = moved }
+            leave(mut w, p, .Idle)
+        },
+        .DeleteUnlink { moved } => { w.trash[moved] = 0; w.at[p] = .Idle },
+        .Rename { n } => {
+            if !take(d, mut w, p) { return .None }
+            let id = w.recorded[n]
+            let refused = id == 0 || w.recorded[1 - n] != 0 || w.dir[1 - n] != 0 || (d.rename_needs_dir && w.dir[n] == 0)
+            if refused { leave(mut w, p, .Idle) } else { w.at[p] = .RenameSave { n, id } }
+        },
+        .RenameSave { n, id } => { w.recorded[n] = 0; w.recorded[1 - n] = id; w.at[p] = .RenameMove { n, id } },
+        .RenameMove { n, id } => {
+            if w.dir[n] == 0 { w.at[p] = .RenameRevert { n, id } } else {
+                w.dir[1 - n] = w.dir[n]
+                w.dir[n] = 0
+                leave(mut w, p, .Idle)
+            }
+        },
+        .RenameRevert { n, id } => { w.recorded[1 - n] = 0; w.recorded[n] = id; leave(mut w, p, .Idle) },
+        .Doctor => { if !take(d, mut w, p) { return .None }; w.at[p] = .DoctorFix },
+        .DoctorFix => {
+            for n in 0..2 {
+                let id = w.recorded[n]
+                let spared = (d.doctor_spares_trash && trashed(w, n)) || (d.doctor_spares_moved && on_disk(w, id))
+                if id != 0 && w.dir[n] == 0 && !spared { w.recorded[n] = 0 }
+            }
+            leave(mut w, p, if d.sweep_locked { .DoctorUnlink { doomed: leftover(w, w.recorded) } } else { .DoctorLoad })
+        },
+        .DoctorLoad => w.at[p] = .DoctorList { seen: w.recorded },
+        .DoctorList { seen } => w.at[p] = .DoctorUnlink { doomed: leftover(w, seen) },
+        .DoctorUnlink { doomed } => {
+            for id in 1..3 { if doomed[id] { w.trash[id] = 0 } }
+            w.at[p] = .Idle
+        },
+    }
+    .Some(w)
+}
+
+/// The next step of `p` failing, for steps whose failure the code handles.
+priv fn stumble(s: World, p: u64) -> Option<World> {
+    let w = s
+    match s.at[p] {
+        .CreateSave { n, .. } => { w.dir[n] = 0; leave(mut w, p, .Idle) },
+        .DeletePrune { n, moved, .. } | .DeleteSave { n, moved, .. } => {
+            if moved == 0 { leave(mut w, p, .Idle) } else { w.at[p] = .DeleteRestore { n, moved } }
+        },
+        .RenameMove { n, id } => w.at[p] = .RenameRevert { n, id },
+        _ => return .None,
+    }
+    .Some(w)
+}
+
+impl verify.Model<World, Act> for Design {
+    fn init(_d: Self, mut out: Vec<World>) { out.push(World {}) }
+
+    fn actions(d: Self, s: World, mut out: Vec<Act>) {
+        for p in 0..2 {
+            if s.at[p] is .Idle {
+                for n in 0..2 {
+                    if s.made < 2 { out.push(.Start { p, first: .Create { n } }) }
+                    if s.recorded[n] != 0 {
+                        out.push(.Start { p, first: .Delete { n, id: s.recorded[n] } })
+                        out.push(.Start { p, first: .Rename { n } })
+                    }
+                }
+                out.push(.Start { p, first: .Doctor })
+                continue
+            }
+            if advance(d, s, p) is .Some(_) { out.push(.Step { p }) }
+            if stumble(s, p) is .Some(_) { out.push(.Fail { p }) }
+            if d.crashes { out.push(.Crash { p }) }
+        }
+        for n in 0..2 { if s.dir[n] != 0 { out.push(.RemoveByHand { n }) } }
+    }
+
+    fn step(d: Self, s: World, a: Act) -> Option<World> {
+        let w = s
+        match a {
+            .Start { p, first } => w.at[p] = first,
+            .Step { p } => return advance(d, s, p),
+            .Fail { p } => return stumble(s, p),
+            .Crash { p } => leave(mut w, p, .Idle),
+            .RemoveByHand { n } => { w.wanted[w.dir[n]] = false; w.dir[n] = 0 },
+        }
+        .Some(w)
+    }
+
+    fn check(_d: Self, s: World, mut out: Vec<verify.FailureId>) {
+        for id in 1..3 {
+            if !s.wanted[id] { continue }
+            if s.recorded[0] != id && s.recorded[1] != id { out.push(broken("record lost")) }
+            if !on_disk(s, id) && s.trash[id] == 0 { out.push(broken("files lost")) }
+        }
+        for n in 0..2 {
+            if s.recorded[n] != 0 && s.dir[n] != 0 && s.recorded[n] != s.dir[n] { out.push(broken("wrong files")) }
+        }
+    }
+}
+
+priv fn broken(what: str) -> verify.FailureId { verify.FailureId.invariant("workspace", .Custom(what.clone())) }
+
+priv fn proof(d: Design) -> verify.Proof<Act> {
+    verify.spec<Design, World, Act>(d).try_explore(.{ name: "ops" }).verdict
+}
+
+/// Checks that `d` fails with `what`.
+priv fn breaks(label: str, d: Design, what: str) -> verify.BreakVerdict {
+    verify.breaks(label, proof(d), op: .Some("workspace"), kind: .Some(.Custom(what.clone())))
+}
+
+priv const FIXED: Design = Design { rename_needs_dir: true, sweep_locked: true, doctor_spares_moved: true }
+
+test "with every safeguard, no workspace anyone wants is lost" { proof(FIXED).assert_proved() }
+
+test "each safeguard the code has is needed" {
+    verify.assert_all_break([
+        breaks("no lock", Design { locks: false, ..FIXED }, "wrong files"),
+        breaks("delete trusts its first look", Design { delete_rechecks: false, ..FIXED }, "record lost"),
+        breaks("doctor ignores trash", Design { doctor_spares_trash: false, ..FIXED }, "record lost"),
+    ])
+}
+
+/// Known gaps, shared with the Go `gw`. Once `ops.blood` closes one, make its safeguard the default
+/// in `Design` and move its line to the test above.
+test "each safeguard the code lacks is a way to lose a workspace" {
+    verify.assert_all_break([
+        // `rename` dies between saving the new name and moving the directory; `doctor --fix` then
+        // takes the workspace for deleted by hand, and drops its record.
+        breaks("doctor drops a half-renamed workspace", Design { doctor_spares_moved: false, ..FIXED }, "record lost"),
+        // `delete` dies with the files in `.trash`; a `rename` that dies too leaves them ownerless.
+        breaks("rename of a half-deleted workspace", Design { rename_needs_dir: false, ..FIXED }, "record lost"),
+        // `doctor --fix` reads the records, then lists `.trash`. A workspace created and moved there in
+        // between looks ownerless and is unlinked, though its `delete` can still fail and restore it.
+        breaks("doctor sweeps without the lock", Design { sweep_locked: false, crashes: false, ..FIXED }, "files lost"),
+    ])
+}
