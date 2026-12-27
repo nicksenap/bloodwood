@@ -20,10 +20,10 @@ priv struct Stored {
     source: Option<gw.models.Source> = .None
 }
 
-pub fn decode(text: str, path: str) -> Vec<gw.models.Workspace> fails { gw.Error } {
+pub fn decode(text: str, path: str) -> Vec<gw.models.Workspace> needs { gw.User } fails { gw.Error } {
     if text.trim().len() == 0 { return [] }
     let stored = try { std.json.decode<Option<Vec<Stored>>>(text)? } catch {
-        _ => fail gw.Error { msg: "corrupt state file ($path). Run: gw doctor --fix" },
+        _ => fail gw.Error { msg: "corrupt state file ($path). Run: ${gw.User.me()} doctor --fix" },
     }
     let out: Vec<gw.models.Workspace> = []
     for s in stored ?? [] {
@@ -35,7 +35,7 @@ pub fn decode(text: str, path: str) -> Vec<gw.models.Workspace> fails { gw.Error
     out
 }
 
-pub fn load(dir: str) -> Vec<gw.models.Workspace> needs { std.sys.Fs } fails { gw.Error } {
+pub fn load(dir: str) -> Vec<gw.models.Workspace> needs { std.sys.Fs, gw.User } fails { gw.Error } {
     let path = file(dir)
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return [],
@@ -43,7 +43,7 @@ pub fn load(dir: str) -> Vec<gw.models.Workspace> needs { std.sys.Fs } fails { g
             let e = gw.io_error("open", std.sys.io(kind, path))
             fail gw.Error { msg: "reading state: ${e.msg}" }
         },
-        std.Malformed { .. } => fail gw.Error { msg: "corrupt state file ($path). Run: gw doctor --fix" },
+        std.Malformed { .. } => fail gw.Error { msg: "corrupt state file ($path). Run: ${gw.User.me()} doctor --fix" },
     }
     decode(text, path)?
 }
@@ -53,7 +53,7 @@ pub fn find(all: Vec<gw.models.Workspace>, name: str) -> Option<gw.models.Worksp
     .None
 }
 
-pub fn save(dir: str, all: Vec<gw.models.Workspace>) needs { std.sys.Fs } fails { gw.Error } {
+pub fn save(dir: str, all: Vec<gw.models.Workspace>) needs { std.sys.Fs, gw.User } fails { gw.Error } {
     let text = std.json.encode(all)
     try {
         std.sys.Fs.make_dir_all(dir)?
@@ -62,7 +62,7 @@ pub fn save(dir: str, all: Vec<gw.models.Workspace>) needs { std.sys.Fs } fails 
 }
 
 /// Takes the lock that serializes state changes between gw processes. Closing it releases it.
-pub fn lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { gw.Error } {
+pub fn lock(dir: str) -> std.os.Fd needs { std.sys.Fs, gw.User } fails { gw.Error } {
     try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail gw.Error { msg: "creating state directory: $e" } }
     let path = std.path.join(dir, "state.lock")
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)? } catch { e => fail gw.Error { msg: "opening state lock: $e" } }
@@ -75,7 +75,7 @@ pub fn lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { gw.Error } {
 }
 
 /// Swaps the record named `name` for `w`.
-pub fn replace(dir: str, name: str, w: gw.models.Workspace) needs { std.sys.Fs } fails { gw.Error } {
+pub fn replace(dir: str, name: str, w: gw.models.Workspace) needs { std.sys.Fs, gw.User } fails { gw.Error } {
     let all = load(dir)?
     for i in 0..all.len() {
         if all[i].name == name {

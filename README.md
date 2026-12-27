@@ -12,15 +12,18 @@ real workspaces.
 Needs Blood v0.0.25 and Clang 16 or newer. Only tested on macOS with Apple Silicon.
 
 ```sh
-blood build -o build/gw
-./build/gw --help
+blood build -o build/bwd
+./build/bwd --help
 ```
 
-To use it beside the Go `gw`, as `gwb`, add this to `~/.zshrc` with the path to your checkout:
+The command is `bwd`, so it can live beside the Go `gw`. (`bw` belongs to Bitwarden.) Put it on your
+`PATH`, then add this to `~/.zshrc` or `~/.bashrc` so `bwd go` and `bwd create` can change directory:
 
 ```sh
-eval "$(~/dev/bloodwood/build/gw shell-init | sed -e 's/^gw()/gwb()/' -e 's|command gw|command ~/dev/bloodwood/build/gw|')"
+eval "$(bwd shell-init)"
 ```
+
+Plugins are shared with Grove and keep their `gw-<name>` names.
 
 ## How it is checked
 
@@ -30,6 +33,9 @@ eval "$(~/dev/bloodwood/build/gw shell-init | sed -e 's/^gw()/gwb()/' -e 's|comm
 - Grove's own Go e2e suite, against the Blood binary
 - `parity/scenario.py`: the same steps with both programs, comparing output and what is left on disk
 - `parity/parity.py`: read-only commands in every format, and timings with `--bench`
+
+Those tests expect a program called `gw`, so `run.sh` runs `bwd` through an alias of that name. Run as
+`gw`, it calls itself `gw` in help and messages.
 
 All of it runs in temporary home directories.
 

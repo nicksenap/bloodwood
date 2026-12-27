@@ -1,11 +1,11 @@
 namespace gw
 
 priv fn parsed(argv: Vec<str>) -> gw.cli.Parsed fails { gw.cli.Usage } {
-    match gw.cli.parse(commands(), argv)? { .Run(p) => p, _ => fail gw.cli.Usage { msg: "did not run" } }
+    match gw.cli.parse("gw", commands("gw"), argv)? { .Run(p) => p, _ => fail gw.cli.Usage { msg: "did not run" } }
 }
 
 priv fn mistake(argv: Vec<str>) -> str {
-    try { let _ = gw.cli.parse(commands(), argv)?; "" } catch { gw.cli.Usage { msg } => msg }
+    try { let _ = gw.cli.parse("gw", commands("gw"), argv)?; "" } catch { gw.cli.Usage { msg } => msg }
 }
 
 test "flags may follow operands, join, and take values either way" {
@@ -35,7 +35,7 @@ test "a wrong type in the config is an error, not a default" {
 }
 
 test "an old repos_dir is migrated on disk and defaults are not" {
-    provide { std.sys.MemFs, User.Of("/h", [], false) } {
+    provide { std.sys.MemFs, User.Of("/h", [], false, "gw") } {
         std.sys.Fs.make_dir_all("/h/.grove")?
         std.sys.write_text("/h/.grove/config.toml", "repos_dir = \"/r\"\n")?
         let .Some(cfg) = gw.config.load()? else { assert false; return }
@@ -46,7 +46,7 @@ test "an old repos_dir is migrated on disk and defaults are not" {
 }
 
 test "a relative state_dir is refused" {
-    provide { std.sys.MemFs, User.Of("/h", [], false) } {
+    provide { std.sys.MemFs, User.Of("/h", [], false, "gw") } {
         std.sys.Fs.make_dir_all("/h/.grove")?
         std.sys.write_text("/h/.grove/config.toml", "state_dir = \"x\"\n")?
         assert (try gw.config.load()) is .Err(_)
@@ -54,9 +54,11 @@ test "a relative state_dir is refused" {
 }
 
 test "corrupt state is an error, never an empty list" {
+    provide { User.Of("/h", [], false, "gw") } {
     assert (try gw.state.decode("[{", "s")) is .Err(_)
     assert gw.state.decode(" \n", "s")?.len() == 0
     assert gw.state.decode("[{\"name\":\"a\",\"repos\":null,\"later\":1}]", "s")?[0].repos.len() == 0
+    }
 }
 
 test "credentials in URLs are masked" {
@@ -120,4 +122,14 @@ test "doctor tells missing workspaces, stale repos and leftover trash apart" {
             "z-1: leftover trash",
         ]
     }
+}
+
+test "the program goes by bwd, unless it is run as gw" {
+    assert called("/x/build/bwd") == "bwd" && called("anything") == "bwd" && called("") == "bwd"
+    assert called("gw") == "gw" && called("/x/gw") == "gw"
+    let page = gw.cli.help("bwd", commands("bwd"), .None)
+    assert page.contains("  bwd [command]") && page.contains("shortcut for bwd ws list") && page.contains("version for bwd")
+    // Only plugins, which are shared with Grove, keep the old name.
+    for c in commands("bwd") { assert !"${c.short} ${c.long}".replace("gw-", "").contains("gw") }
+    assert !gw.shell.named(gw.shell.BASH, "bwd").contains("gw")
 }

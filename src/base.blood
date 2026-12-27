@@ -10,6 +10,12 @@ pub fn io_error(what: str, e: std.sys.IoError) -> Error {
     Error { msg: "$what ${e.path}: ${std.text.lower(e.kind.message())}" }
 }
 
+pub const NAME: str = "bwd"
+
+/// What to call the program in help and messages, given the path it was run as. It answers to `gw`
+/// when run through an alias of that name, as Grove's own tests do.
+pub fn called(arg0: str) -> str { if (std.path.file_name(arg0) ?? "") == "gw" { "gw" } else { NAME } }
+
 /// The environment and global switches, read once at startup so parallel tasks can use them.
 pub shareable service User {
     fn home() -> str
@@ -18,9 +24,11 @@ pub shareable service User {
     /// Every variable as `NAME=value`.
     fn vars() -> Vec<str>
     fn hooks_off() -> bool
+    /// The name this program was run by, for help and messages.
+    fn me() -> str
 }
 
-pub layer User.Of(home: str, vars: Vec<str>, hooks_off: bool): User {
+pub layer User.Of(home: str, vars: Vec<str>, hooks_off: bool, me: str): User {
     fn home() -> str { home.clone() }
     fn var(name: str) -> str {
         let key = "$name="
@@ -29,6 +37,7 @@ pub layer User.Of(home: str, vars: Vec<str>, hooks_off: bool): User {
     }
     fn vars() -> Vec<str> { vars.clone() }
     fn hooks_off() -> bool { hooks_off }
+    fn me() -> str { me.clone() }
 }
 
 /// What nearly every command needs from the outside.

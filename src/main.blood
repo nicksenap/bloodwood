@@ -1,4 +1,4 @@
-/// `gw`: the command table and the commands themselves.
+/// The command table and the commands themselves.
 namespace gw
 
 pub const VERSION: str = "1.1.22-blood"
@@ -14,8 +14,22 @@ priv fn list_flag(help: str) -> gw.cli.Flag { gw.cli.Flag { name: "repos", short
 
 priv const FROM_CWD: str = "Auto-detects workspace from cwd if name omitted."
 
-/// Every command, with its help.
-pub fn commands() -> Vec<gw.cli.Command> {
+/// Every command, with its help, for a program called `me`.
+pub fn commands(me: str) -> Vec<gw.cli.Command> {
+    let all = command_table()
+    // The table is written for `gw`; plugins stay `gw-<name>`.
+    for c in mut all {
+        c.short = c.short.replace("gw ", "$me ")
+        c.long = c.long.replace("gw ", "$me ")
+        for f in mut c.flags {
+            f.help = f.help.replace("gw ", "$me ")
+            f.deprecated = f.deprecated.replace("gw ", "$me ")
+        }
+    }
+    all
+}
+
+priv fn command_table() -> Vec<gw.cli.Command> {
     let listing: Vec<gw.cli.Flag> = [json_flag(), output_flag(), on("status", "s", "Include git status")]
     let deleting: Vec<gw.cli.Flag> = [on("stdin", "", "Read newline-delimited workspace names from stdin"), on("yes", "y", "Confirm deletion of workspace names read from stdin")]
     [
@@ -167,7 +181,7 @@ priv fn run_list(p: gw.cli.Parsed) -> str needs { App, std.sys.Tty } fails { Err
     let format = gw.output.resolve(p.text("output"), p.on("json"))?
     let all = gw.state.load(gw.config.dirs()?.state)?
     if all.len() == 0 && format is .Table {
-        gw.console.info(if p.on("status") { "No workspaces." } else { "No workspaces. Create one with: gw create <name> -r repo1,repo2 -b branch" })
+        gw.console.info(if p.on("status") { "No workspaces." } else { "No workspaces. Create one with: ${gw.User.me()} create <name> -r repo1,repo2 -b branch" })
         return ""
     }
     if !p.on("status") { return render_list(all, format, stdout_width()) }
@@ -192,7 +206,7 @@ priv fn run_show(p: gw.cli.Parsed) -> str needs { std.sys.Fs, std.sys.Tty, User 
     let name = p.arg(0)
     let found = if name.len() > 0 { gw.state.find(all, name) } else { gw.state.containing(all, gw.workspace.cwd()?) }
     let .Some(w) = found else {
-        fail Error { msg: if name.len() > 0 { "Workspace not found: $name" } else { "Not inside a workspace. Pass a workspace name: gw ws show NAME" } }
+        fail Error { msg: if name.len() > 0 { "Workspace not found: $name" } else { "Not inside a workspace. Pass a workspace name: ${gw.User.me()} ws show NAME" } }
     }
     match format {
         .Json => gw.output.json(w),
@@ -256,7 +270,7 @@ priv struct StatusLine {
 priv fn short(r: gw.workspace.RepoStatus) -> str { if r.changed > 0 { "${r.changed} changed" } else { r.status.clone() } }
 
 priv fn run_status(p: gw.cli.Parsed) -> str needs { App, std.sys.Tty } fails { Error } {
-    if p.on("all") { gw.console.warning("--all is deprecated. Use: gw list -s") }
+    if p.on("all") { gw.console.warning("--all is deprecated. Use: ${gw.User.me()} list -s") }
     let format = gw.output.resolve(p.text("output"), p.on("json"))?
     let w = gw.workspace.select(p.arg(0))?
     let results = gw.workspace.status(w, p.on("pr"))
@@ -364,24 +378,25 @@ pub fn main() -> u8 {
         let vars: Vec<str> = []
         for e in std.sys.Env.vars_bytes() { vars.push("${std.text.from_utf8_lossy(e.key.view_of())}=${std.text.from_utf8_lossy(e.value.view_of())}") }
         let argv = std.os.args()
+        let me = called(if std.sys.Env.arg0_bytes() is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" })
         let home = std.sys.Env.var("HOME") ?? ""
         let completing = argv.len() > 0 && argv[0] == "__complete"
-        let parsed: Result<gw.cli.Outcome, gw.cli.Usage> = if completing { .Ok(.Help("")) } else { try gw.cli.parse(commands(), argv) }
+        let parsed: Result<gw.cli.Outcome, gw.cli.Usage> = if completing { .Ok(.Help("")) } else { try gw.cli.parse(me, commands(me), argv) }
         let hooks_off = if parsed is .Ok(.Run(p)) { p.on("no-hooks") } else { false }
         let verbose = if parsed is .Ok(.Run(p)) { p.on("verbose") && p.path != "status" } else { false }
-        provide { User.Of(home, vars.clone(), hooks_off), gw.log.Log.File(std.path.join(std.path.join(home, ".grove"), "grove.log"), verbose), gw.git.Git.Live(git_env(vars)) } {
+        provide { User.Of(home, vars.clone(), hooks_off, me), gw.log.Log.File(std.path.join(std.path.join(home, ".grove"), "grove.log"), verbose), gw.git.Git.Live(git_env(vars)) } {
             try {
                 if completing {
-                    std.sys.Stdio.write_out(gw.commands.complete(commands(), argv.slice(1, argv.len())))?
+                    std.sys.Stdio.write_out(gw.commands.complete(commands(me), argv.slice(1, argv.len())))?
                     return 0
                 }
                 match parsed {
                     .Ok(.Help(page)) => std.sys.Stdio.write_out(page)?,
-                    .Ok(.Version) => std.sys.Stdio.write_out("gw $VERSION\n")?,
+                    .Ok(.Version) => std.sys.Stdio.write_out("$me $VERSION\n")?,
                     .Ok(.Run(p)) => {
                         for n in p.notices { std.sys.Stdio.eprintln(n) }
                         std.sys.Fs.make_dir_all(grove_dir()) ?? ()
-                        if p.path != "unlink-trash" && p.path != "plugin search" { gw.log.info("gw ${p.path}") }
+                        if p.path != "unlink-trash" && p.path != "plugin search" { gw.log.info("$me ${p.path}") }
                         std.sys.Stdio.write_out(dispatch(p)?)?
                     },
                     .Err(u) => {

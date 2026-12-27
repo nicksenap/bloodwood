@@ -20,17 +20,17 @@ pub fn run(p: gw.cli.Parsed, width: u64) -> str needs { gw.App, std.sys.Tty } fa
         "sync" => gw.ops.sync(gw.workspace.select(p.arg(0))?),
         "reset" => gw.ops.reset(gw.workspace.select(p.arg(0))?, p.on("discard")),
         "stats" => stats(),
-        "shell-init" => return if p.text("shell") == "nu" || p.text("shell") == "nushell" { gw.shell.NUSHELL } else { gw.shell.BASH },
-        "completion bash" => return gw.shell.COMPLETE_BASH,
-        "completion zsh" => return gw.shell.COMPLETE_ZSH,
-        "completion fish" => return gw.shell.COMPLETE_FISH,
+        "shell-init" => return if p.text("shell") == "nu" || p.text("shell") == "nushell" { gw.shell.named(gw.shell.NUSHELL, gw.User.me()) } else { gw.shell.named(gw.shell.BASH, gw.User.me()) },
+        "completion bash" => return gw.shell.named(gw.shell.COMPLETE_BASH, gw.User.me()),
+        "completion zsh" => return gw.shell.named(gw.shell.COMPLETE_ZSH, gw.User.me()),
+        "completion fish" => return gw.shell.named(gw.shell.COMPLETE_FISH, gw.User.me()),
         "preset add" => preset_add(p)?,
         "preset list" => return preset_list(p, width)?,
         "preset show" => return preset_show(p)?,
         "preset remove" => preset_remove(p)?,
         "add-dir" => add_dir(p)?,
         "remove-dir" => remove_dir(p)?,
-        "plugin" => return gw.cli.help(gw.commands(), .Some(plugin_index())),
+        "plugin" => return gw.cli.help(gw.User.me(), gw.commands(gw.User.me()), .Some(plugin_index())),
         "plugin install" => gw.plugin.install(p.arg(0))?,
         "plugin search" => return plugin_search(p, width),
         "plugin list" => return plugin_list(p, width),
@@ -46,13 +46,13 @@ pub fn run(p: gw.cli.Parsed, width: u64) -> str needs { gw.App, std.sys.Tty } fa
                 fail gw.Error { msg: e.msg.clone() }
             }
         },
-        _ => fail gw.Error { msg: "gw ${p.path} is not a command" },
+        _ => fail gw.Error { msg: "${gw.User.me()} ${p.path} is not a command" },
     }
     ""
 }
 
 priv fn plugin_index() -> u64 {
-    let all = gw.commands()
+    let all = gw.commands(gw.NAME)
     for i in 0..all.len() { if all[i].path == "plugin" { return i } }
     0
 }
@@ -335,7 +335,7 @@ priv fn go(p: gw.cli.Parsed) -> str needs { gw.App, std.sys.Tty } fails { gw.Err
     if p.on("close-tab") {
         if p.on("delete") && here is .Some(w) { leave(w.name)? }
         if gw.hooks.find("on_close") is .None {
-            fail gw.Error { msg: "No on_close hook configured. Set one in ~/.grove/config.toml:\n\n  [hooks]\n  on_close = \"gw zellij close-pane\"" }
+            fail gw.Error { msg: "No on_close hook configured. Set one in ~/.grove/config.toml:\n\n  [hooks]\n  on_close = \"${gw.User.me()} zellij close-pane\"" }
         }
         // Without a workspace to describe, the hook's placeholders are empty. Any failure is final.
         if gw.hooks.fire("on_close", gw.hooks.Vars {}) is .Some(f) { fail gw.Error { msg: f.msg.clone() } }
@@ -353,14 +353,14 @@ priv fn go(p: gw.cli.Parsed) -> str needs { gw.App, std.sys.Tty } fails { gw.Err
     let all = gw.state.load(gw.config.dirs()?.state)?
     let name = p.arg(0)
     if name.len() == 0 {
-        if all.len() == 0 { fail gw.Error { msg: "No workspaces. Create one first: gw create ..." } }
+        if all.len() == 0 { fail gw.Error { msg: "No workspaces. Create one first: ${gw.User.me()} create ..." } }
         let on: str = if here is .Some(w) { w.name.clone() } else { "" }
         let rows: Vec<str> = [if w.name == on { "${w.name}  (current)" } else { w.name.clone() } for w in all]
         if on.len() > 0 { rows.push(BACK.clone()) }
         let .Some(picked) = gw.picker.one("Select workspace", rows)? else { fail quit() }
         if picked == BACK {
             let dirs = gw.config.require()?.repo_dirs
-            if dirs.len() == 0 { fail gw.Error { msg: "No repo dirs configured. Run: gw add-dir <path>" } }
+            if dirs.len() == 0 { fail gw.Error { msg: "No repo dirs configured. Run: ${gw.User.me()} add-dir <path>" } }
             let .Some(to) = gw.picker.one("Select repo directory", dirs)? else { fail quit() }
             return to
         }
@@ -418,7 +418,7 @@ priv fn repos(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } fails { gw.E
     let format = gw.output.resolve(p.text("output"), p.on("json"))?
     let cfg = gw.config.require()?
     if cfg.repo_dirs.len() == 0 {
-        gw.console.error("No repo directories configured. Run: gw add-dir <path>")
+        gw.console.error("No repo directories configured. Run: ${gw.User.me()} add-dir <path>")
         return ""
     }
     let all = gw.discover.repos(cfg.repo_dirs)
@@ -471,7 +471,7 @@ priv fn preset_add(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Er
     let names: Vec<str> = trimmed(p.text("repos").split(","))
     if p.text("repos").len() == 0 {
         let known = unique_repos(cfg)
-        if known.len() == 0 { fail gw.Error { msg: "No repos found. Run: gw add-dir <path>" } }
+        if known.len() == 0 { fail gw.Error { msg: "No repos found. Run: ${gw.User.me()} add-dir <path>" } }
         let .Some(picked) = gw.picker.many("Select repos for preset:", [r.name.clone() for r in known])? else { fail quit() }
         names = picked
     }
@@ -561,7 +561,7 @@ priv fn plugin_list(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } {
     if p.on("json") { return gw.output.json(all) }
     if all.len() == 0 {
         gw.console.info("No plugins installed")
-        std.sys.Stdio.eprintln("  Install one with: gw plugin install <owner/repo>")
+        std.sys.Stdio.eprintln("  Install one with: ${gw.User.me()} plugin install <owner/repo>")
         return ""
     }
     let rows: Vec<Vec<str>> = []
@@ -571,7 +571,7 @@ priv fn plugin_list(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } {
 
 priv fn report() -> str needs { gw.App } {
     let kernel = (gw.git.Git.tool("uname", "/", ["-sm"]) ?? "unknown").trim()
-    let out: str = "## Environment\n\n- **gw version:** ${gw.VERSION}\n- **OS/Arch:** $kernel\n"
+    let out: str = "## Environment\n\n- **${gw.User.me()} version:** ${gw.VERSION}\n- **OS/Arch:** $kernel\n"
     if gw.User.var("SHELL").len() > 0 { out.push("- **Shell:** ${gw.User.var("SHELL")}\n") }
     if (try gw.git.Git.run("/", ["--version"])) is .Ok(v) { out.push("- **Git:** $v\n") }
     out.push("\n## Workspaces\n\n")
@@ -604,7 +604,7 @@ priv fn report() -> str needs { gw.App } {
 priv fn bug_report(p: gw.cli.Parsed) -> str needs { gw.App } {
     let text = report()
     if p.on("print") || !std.sys.Stdio.is_tty(0) { return "$text\n" }
-    let url: str = "https://github.com/nicksenap/grove/issues/new?title=Bug%3A+&body="
+    let url: str = "https://github.com/nicksenap/bloodwood/issues/new?title=Bug%3A+&body="
     std.url.encode_form(mut url, text)
     gw.console.info("Collected diagnostics. Opening GitHub issue in browser...")
     gw.console.info("Review the issue before submitting — it contains log output.")
@@ -617,7 +617,7 @@ pub fn complete(cmds: Vec<gw.cli.Command>, typed: Vec<str>) -> str needs { gw.Ap
     let words: Vec<str> = []
     // 4 tells the shell not to offer file names.
     let directive = "4"
-    match gw.cli.complete(cmds, typed) {
+    match gw.cli.complete(gw.User.me(), cmds, typed) {
         .Words(w) => words = w.clone(),
         .Value { path, flag, args } => match values(path, flag, args) {
             .Some(v) => words = v.clone(),

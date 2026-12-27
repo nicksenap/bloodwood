@@ -76,9 +76,11 @@ test "remote URLs" {
 }
 
 test "plugin repos and release files" {
-    assert gw.plugin.parse_repo("https://github.com/o/gw-x/")? == ("o", "gw-x")
-    assert gw.plugin.parse_repo("dispatch")? == ("nicksenap", "gw-dispatch")
-    for bad in ["nope", "a/", "a/b/c", "a/b?x", "../.."] { assert (try gw.plugin.parse_repo(bad)) is .Err(_) }
+    provide { gw.User.Of("/h", [], false, "gw") } {
+        assert gw.plugin.parse_repo("https://github.com/o/gw-x/")? == ("o", "gw-x")
+        assert gw.plugin.parse_repo("dispatch")? == ("nicksenap", "gw-dispatch")
+        for bad in ["nope", "a/", "a/b/c", "a/b?x", "../.."] { assert (try gw.plugin.parse_repo(bad)) is .Err(_) }
+    }
     assert gw.plugin.pick_asset(["x_1_linux_amd64.tar.gz", "x_1_darwin_arm64.tar.gz"], "darwin", "arm64") == Option<u64>.Some(1)
     let sum = "a".repeat(64)
     assert gw.plugin.expected_sum("$sum  f.tar.gz\n", "f.tar.gz") == Option<str>.Some(sum)

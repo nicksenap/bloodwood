@@ -19,7 +19,7 @@ pub struct Flag {
 @derive(Copy)
 pub enum Arity { Any, None, Max(u64), Exact(u64), Min(u64) }
 
-/// One command. `path` is its words after `gw`, such as `ws list`.
+/// One command. `path` is its words after the program's name, such as `ws list`.
 pub struct Command {
     pub path: str
     /// Placeholder text after the command's name, such as `[NAME]`.
@@ -106,14 +106,14 @@ priv fn find_command(cmds: Vec<Command>, path: str) -> Option<u64> {
 }
 
 /// Every flag `cmd` accepts. A command's own flag hides a global one of the same name.
-priv fn accepted(cmds: Vec<Command>, at: Option<u64>) -> Vec<Flag> {
+priv fn accepted(me: str, cmds: Vec<Command>, at: Option<u64>) -> Vec<Flag> {
     let out: Vec<Flag> = []
-    let label: str = "gw"
+    let label: str = me.clone()
     if at is .Some(i) {
         for f in cmds[i].flags { out.push(f.clone()) }
         label = last_word(cmds[i].path)
     } else {
-        out.push(Flag { name: "version", short: "v", kind: .Bool, help: "version for gw" })
+        out.push(Flag { name: "version", short: "v", kind: .Bool, help: "version for $me" })
     }
     for g in global_flags() {
         let shadowed = false
@@ -153,7 +153,7 @@ priv fn checked(f: Flag, value: str) -> str fails { Usage } {
 }
 
 /// Picks the command `argv` names, skipping flags and their values, and returns the other words.
-priv fn route(cmds: Vec<Command>, argv: Vec<str>) -> (Option<u64>, Vec<str>) {
+priv fn route(me: str, cmds: Vec<Command>, argv: Vec<str>) -> (Option<u64>, Vec<str>) {
     let at: Option<u64> = .None
     let rest: Vec<str> = []
     let i: u64 = 0
@@ -165,7 +165,7 @@ priv fn route(cmds: Vec<Command>, argv: Vec<str>) -> (Option<u64>, Vec<str>) {
         if word == "--" { settled = true; rest.push(word); continue }
         if word.starts_with("-") && word.len() > 1 {
             rest.push(word.clone())
-            if takes_next(accepted(cmds, at), word) && i < argv.len() {
+            if takes_next(accepted(me, cmds, at), word) && i < argv.len() {
                 rest.push(argv[i].clone())
                 i += 1
             }
@@ -190,11 +190,11 @@ pub enum Wanted {
     Value { path: str, flag: str, args: Vec<str> }
 }
 
-pub fn complete(cmds: Vec<Command>, typed: Vec<str>) -> Wanted {
+pub fn complete(me: str, cmds: Vec<Command>, typed: Vec<str>) -> Wanted {
     let cur: str = if typed.len() > 0 { typed[typed.len() - 1].clone() } else { "" }
     let before = typed.slice(0, if typed.len() > 0 { typed.len() - 1 } else { 0 })
-    let (at, rest) = route(cmds, before)
-    let flags = accepted(cmds, at)
+    let (at, rest) = route(me, cmds, before)
+    let flags = accepted(me, cmds, at)
     let path: str = if at is .Some(k) { cmds[k].path.clone() } else { "" }
     let args: Vec<str> = []
     let i: u64 = 0
@@ -236,19 +236,19 @@ priv fn takes_next(flags: Vec<Flag>, word: str) -> bool {
 }
 
 /// Parses `argv`, the words after the program's name.
-pub fn parse(cmds: Vec<Command>, argv: Vec<str>) -> Outcome fails { Usage } {
+pub fn parse(me: str, cmds: Vec<Command>, argv: Vec<str>) -> Outcome fails { Usage } {
     if argv.len() > 0 && argv[0] == "help" {
-        let (at, _) = route(cmds, argv.slice(1, argv.len()))
-        return .Help(help(cmds, at))
+        let (at, _) = route(me, cmds, argv.slice(1, argv.len()))
+        return .Help(help(me, cmds, at))
     }
-    let (at, rest) = route(cmds, argv)
-    let flags = accepted(cmds, at)
+    let (at, rest) = route(me, cmds, argv)
+    let flags = accepted(me, cmds, at)
     if at is .None {
         // A word that names no command wins over a bad flag: it may be a plugin with its own flags.
         let i: u64 = 0
         while i < rest.len() && rest[i] != "--" {
             if rest[i].starts_with("-") && rest[i].len() > 1 { i += if takes_next(flags, rest[i]) { 2 } else { 1 }; continue }
-            fail Usage { msg: "unknown command ${std.text.fmt_quoted(rest[i])} for \"gw\"${suggestions(cmds, rest[i])}", unknown: rest[i].clone() }
+            fail Usage { msg: "unknown command ${std.text.fmt_quoted(rest[i])} for \"$me\"${suggestions(cmds, rest[i])}", unknown: rest[i].clone() }
         }
     }
     let p = Parsed { path: if at is .Some(k) { cmds[k].path.clone() } else { "" }, args: [], given: [], notices: [] }
@@ -301,13 +301,13 @@ pub fn parse(cmds: Vec<Command>, argv: Vec<str>) -> Outcome fails { Usage } {
         }
         p.args.push(word)
     }
-    if p.on("help") { return .Help(help(cmds, at)) }
+    if p.on("help") { return .Help(help(me, cmds, at)) }
     let .Some(k) = at else {
         if p.on("version") { return .Version }
-        return .Help(help(cmds, at))
+        return .Help(help(me, cmds, at))
     }
-    if !cmds[k].runs { return .Help(help(cmds, at)) }
-    check_arity(cmds[k], p.args)?
+    if !cmds[k].runs { return .Help(help(me, cmds, at)) }
+    check_arity(me, cmds[k], p.args)?
     .Run(p)
 }
 
@@ -316,11 +316,11 @@ priv fn record(mut p: Parsed, f: Flag, value: str) fails { Usage } {
     if f.deprecated.len() > 0 { p.notices.push("Flag --${f.name} has been deprecated, ${f.deprecated}") }
 }
 
-priv fn check_arity(c: Command, args: Vec<str>) fails { Usage } {
+priv fn check_arity(me: str, c: Command, args: Vec<str>) fails { Usage } {
     let n = args.len()
     match c.arity {
         .Any => {},
-        .None => if n > 0 { fail Usage { msg: "unknown command ${std.text.fmt_quoted(args[0])} for \"gw ${c.path}\"" } },
+        .None => if n > 0 { fail Usage { msg: "unknown command ${std.text.fmt_quoted(args[0])} for \"$me ${c.path}\"" } },
         .Max(m) => if n > m { fail Usage { msg: "accepts at most $m arg(s), received $n" } },
         .Exact(m) => if n != m { fail Usage { msg: "accepts $m arg(s), received $n" } },
         .Min(m) => if n < m { fail Usage { msg: "requires at least $m arg(s), only received $n" } },
@@ -375,8 +375,8 @@ priv fn flag_table(flags: Vec<Flag>) -> str {
     out
 }
 
-/// The help page of the command at `at`, or of `gw` itself.
-pub fn help(cmds: Vec<Command>, at: Option<u64>) -> str {
+/// The help page of the command at `at`, or of the program itself.
+pub fn help(me: str, cmds: Vec<Command>, at: Option<u64>) -> str {
     let path: str = ""
     let usage: str = ""
     let about: str = "Manages multi-repo worktree-based workspaces"
@@ -393,7 +393,7 @@ pub fn help(cmds: Vec<Command>, at: Option<u64>) -> str {
         for f in c.flags { if f.deprecated.len() == 0 { own.push(f.clone()) } }
         own.push(help_flag(last_word(c.path)))
     } else {
-        own = accepted(cmds, .None)
+        own = accepted(me, cmds, .None)
     }
     sort_flags(mut own)
     let children: Vec<u64> = []
@@ -407,9 +407,9 @@ pub fn help(cmds: Vec<Command>, at: Option<u64>) -> str {
         if !cmds[i].hidden { children.push(i) }
     }
     let out: str = "$about\n\nUsage:\n"
-    if runs { out.push("  gw$usage [flags]\n") }
+    if runs { out.push("  $me$usage [flags]\n") }
     if children.len() > 0 {
-        out.push("  gw${if path.len() > 0 { " $path" } else { "" }} [command]\n") }
+        out.push("  $me${if path.len() > 0 { " $path" } else { "" }} [command]\n") }
     out.push(aliases)
     if children.len() > 0 {
         out.push("\nAvailable Commands:\n")
@@ -427,7 +427,7 @@ pub fn help(cmds: Vec<Command>, at: Option<u64>) -> str {
         out.push("\nGlobal Flags:\n${flag_table(inherited)}")
     }
     if children.len() > 0 {
-        out.push("\nUse \"gw${if path.len() > 0 { " $path" } else { "" }} [command] --help\" for more information about a command.\n")
+        out.push("\nUse \"$me${if path.len() > 0 { " $path" } else { "" }} [command] --help\" for more information about a command.\n")
     }
     out
 }

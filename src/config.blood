@@ -178,7 +178,7 @@ pub fn load() -> Option<gw.models.Config> needs { std.sys.Fs, gw.User } fails { 
 
 /// The config, or a failure telling the user to run `gw init`.
 pub fn require() -> gw.models.Config needs { std.sys.Fs, gw.User } fails { gw.Error } {
-    let .Some(cfg) = load()? else { fail gw.Error { msg: "Grove not initialized. Run: gw init <repo-dir>" } }
+    let .Some(cfg) = load()? else { fail gw.Error { msg: "Grove not initialized. Run: ${gw.User.me()} init <repo-dir>" } }
     cfg
 }
 

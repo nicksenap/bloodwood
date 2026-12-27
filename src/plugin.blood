@@ -96,12 +96,12 @@ priv struct Asset { name: str = "", browser_download_url: str = "" }
 priv struct Release { tag_name: str = "", @std.Json(default: true) assets: Vec<Asset> }
 
 /// `owner/repo` parts of an install argument, looking a bare name up in the registry.
-pub fn parse_repo(arg: str) -> (str, str) fails { gw.Error } {
+pub fn parse_repo(arg: str) -> (str, str) needs { gw.User } fails { gw.Error } {
     let full = arg.clone()
     if !arg.contains("/") {
         full = ""
         for k in registry() { if k.name == arg { full = k.repo.clone() } }
-        if full.len() == 0 { fail gw.Error { msg: "unknown plugin ${std.text.fmt_quoted(arg)}; use owner/repo, or see: gw plugin search" } }
+        if full.len() == 0 { fail gw.Error { msg: "unknown plugin ${std.text.fmt_quoted(arg)}; use owner/repo, or see: ${gw.User.me()} plugin search" } }
     }
     for p in ["https://", "http://", "github.com/"] { full = std.text.strip_prefix(full, p) ?? full.clone() }
     full = std.text.strip_suffix(full, "/") ?? full.clone()
@@ -253,7 +253,7 @@ priv fn origin(name: str) -> Option<str> needs { std.sys.Fs, gw.User } {
 pub fn upgrade(name: str) needs { gw.App } fails { gw.Error } {
     if name.len() > 0 {
         check_name(name)?
-        let .Some(repo) = origin(name) else { fail gw.Error { msg: "plugin ${std.text.fmt_quoted(name)} has no install metadata — reinstall with: gw plugin install <repo>" } }
+        let .Some(repo) = origin(name) else { fail gw.Error { msg: "plugin ${std.text.fmt_quoted(name)} has no install metadata — reinstall with: ${gw.User.me()} plugin install <repo>" } }
         install(repo)?
         return
     }

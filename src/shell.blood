@@ -1,6 +1,9 @@
 /// Shell code gw prints for users to source.
 namespace gw.shell
 
+/// `code`, which is written for `gw`, for a program called `me`.
+pub fn named(code: str, me: str) -> str { code.replace("gw", me) }
+
 /// Wraps gw in a function, so `gw go` and `gw create` can change the shell's directory.
 pub const BASH: str = "gw() {\n    if [ \"$$1\" = \"go\" ]; then\n        local output\n        output=\"$$(command gw \"$$@\")\"\n        local rc=$$?\n        if [ $$rc -eq 0 ] && [ -n \"$$output\" ] && [ -d \"$$output\" ]; then\n            cd \"$$output\" || return 1\n        else\n            echo \"$$output\"\n        fi\n        return $$rc\n    fi\n\n    if [ \"$$1\" = \"create\" ]; then\n        local cdfile\n        cdfile=\"$$(mktemp \"$${TMPDIR:-/tmp}/.grove_cd.XXXXXX\")\"\n        GROVE_CD_FILE=\"$$cdfile\" command gw \"$$@\"\n        local rc=$$?\n        if [ $$rc -eq 0 ] && [ -s \"$$cdfile\" ]; then\n            local dir\n            dir=\"$$(cat \"$$cdfile\")\"\n            [ -d \"$$dir\" ] && cd \"$$dir\"\n        fi\n        rm -f \"$$cdfile\"\n        return $$rc\n    fi\n\n    command gw \"$$@\"\n}\n"
 
