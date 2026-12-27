@@ -1,0 +1,147 @@
+/// Usage history in `~/.grove/stats.json`, and the report `gw stats` prints.
+namespace gw.stats
+
+@derive(std.Json, Eq)
+pub struct Event {
+    pub event: str = ""
+    pub timestamp: str = ""
+    pub workspace_name: str = ""
+    pub branch: str = ""
+    pub repo_names: Option<Vec<str>> = .None
+    pub repo_count: u64 = 0
+}
+
+priv fn file() -> str needs { gw.User } { std.path.join(gw.grove_dir(), "stats.json") }
+
+/// The recorded events, oldest first. A corrupt file counts as empty.
+pub fn load() -> Vec<Event> needs { std.sys.Fs, gw.User } {
+    let .Ok(bytes) = try std.sys.Fs.read(file()) else { return [] }
+    std.json.decode<Vec<Event>>(std.text.from_utf8_lossy(bytes.view_of())) ?? []
+}
+
+/// Adds an event. Statistics never fail a command.
+pub fn record(event: str, w: gw.models.Workspace) needs { std.sys.Fs, std.sys.Clock, gw.User } {
+    let all = load()
+    all.push(Event {
+        event: event.clone(), timestamp: gw.ops.stamp(), workspace_name: w.name.clone(), branch: w.branch.clone(),
+        repo_names: .Some([r.repo_name.clone() for r in w.repos]), repo_count: w.repos.len(),
+    })
+    std.sys.Fs.write_atomic(file(), gw.output.json(all).trim_end()) ?? ()
+}
+
+/// Repos of created workspaces, most recently used first.
+pub fn recent_repos(all: Vec<Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..all.len() {
+        let e = all[all.len() - 1 - k].clone()
+        if e.event != "workspace_created" { continue }
+        for n in e.repo_names ?? [] { if !out.contains(n) { out.push(n.clone()) } }
+    }
+    out
+}
+
+/// A recorded wall-clock time as seconds, read as if it were UTC.
+pub fn seconds(stamp: str) -> Option<i64> {
+    match try std.time.parse_rfc3339("${stamp}Z") { .Ok(t) => .Some(t.ns / 1_000_000_000), .Err(_) => .None }
+}
+
+priv const LEVELS: [str; 5] = ["\u{1b}[2m·\u{1b}[0m", "\u{1b}[38;5;130m█\u{1b}[0m", "\u{1b}[38;5;166m█\u{1b}[0m", "\u{1b}[38;5;208m█\u{1b}[0m", "\u{1b}[38;5;214m█\u{1b}[0m"]
+priv const PLAIN: [str; 5] = ["·", "█", "█", "█", "█"]
+priv const DAYS: [str; 7] = ["Mon", "   ", "Wed", "   ", "Fri", "   ", "   "]
+
+/// Days since 1970-01-01 of the Monday on or before `day`.
+priv fn monday(day: i64) -> i64 { day - (day + 3) % 7 }
+
+/// A year of created workspaces as a calendar, one column per week, ending on `today`.
+pub fn heatmap(all: Vec<Event>, today: i64, color: bool) -> str {
+    let start = monday(today - 7 * 52)
+    let counts: Map<i64, u64> = Map.new()
+    let most: u64 = 1
+    for e in all {
+        if e.event != "workspace_created" { continue }
+        let .Some(s) = seconds(e.timestamp) else { continue }
+        let day = s / 86400
+        let n = (counts.lookup(day) ?? 0) + 1
+        counts.insert(day, n)
+        most = std.num.max(most, n)
+    }
+    let glyph: Vec<str> = []
+    for i in 0..5 { glyph.push(if color { LEVELS[i].clone() } else { PLAIN[i].clone() }) }
+    let weeks = ((today - start) / 7 + 1).to_u64()
+    let months: str = ""
+    let previous: str = ""
+    for c in 0..weeks {
+        let month = std.time.month_short(std.time.civil_from_days(start + 7 * c.to_i64()).month)
+        if month != previous {
+            previous = month.clone()
+            if c >= months.len() && c + 3 <= weeks {
+                months.push(" ".repeat(c - months.len()))
+                months.push("$month ")
+            }
+        }
+    }
+    if months.len() < weeks { months.push(" ".repeat(weeks - months.len())) }
+    let out: str = "     ${months[0..weeks]}\n"
+    for row in 0..7 {
+        out.push("${DAYS[row]}  ")
+        for c in 0..weeks {
+            let n = counts.lookup(start + (7 * c + row).to_i64()) ?? 0
+            out.push(glyph[if n == 0 { 0 } else { std.num.clamp(n * 4 / most, 1, 4) }])
+        }
+        out.push("\n")
+    }
+    out.push("     Less ")
+    for g in glyph { out.push(g) }
+    out.push(" More\n")
+    out
+}
+
+/// The whole report, for `now` in seconds at `offset` seconds east of UTC.
+pub fn report(all: Vec<Event>, now: i64, offset: i64, color: bool) -> str {
+    let created: u64 = 0
+    let deleted: u64 = 0
+    let week: u64 = 0
+    let month: u64 = 0
+    let usage: Map<str, u64> = Map.new()
+    let born: Map<str, i64> = Map.new()
+    let died: Map<str, i64> = Map.new()
+    let local = std.time.civil_from_days((now + offset) / 86400)
+    let day = local.day.to_i64()
+    let back = std.time.Date { year: if local.month == 1 { local.year - 1 } else { local.year }, month: if local.month == 1 { std.time.Month(12) } else { std.time.Month(local.month - 1) }, day: std.time.Day(1) }
+    let month_ago = now - ((now + offset) / 86400 - std.time.days_from_civil(back) - day + 1) * 86400
+    for e in all {
+        let at = seconds(e.timestamp) ?? 0
+        if e.event == "workspace_created" {
+            created += 1
+            if at > now - 7 * 86400 { week += 1 }
+            if at > month_ago { month += 1 }
+            for r in e.repo_names.clone() ?? [] { usage.insert(r.clone(), (usage.lookup(r) ?? 0) + 1) }
+            born.insert(e.workspace_name.clone(), at)
+        } else if e.event == "workspace_deleted" {
+            deleted += 1
+            died.insert(e.workspace_name.clone(), at)
+        }
+    }
+    let total: i64 = 0
+    let lives: i64 = 0
+    for name in born.keys() {
+        if died.lookup(name) is .Some(d) { total += d - (born.lookup(name) ?? 0); lives += 1 }
+    }
+    let life: str = if lives == 0 { "n/a" } else { let hours = total / lives / 3600; "${hours / 24}d ${hours % 24}h" }
+    let active = if created > deleted { created - deleted } else { 0 }
+    let out: str = "\n${heatmap(all, (now + offset) / 86400, color)}\n$created created  ·  $active active  ·  $week this week  ·  $month this month  ·  avg lifetime $life\n"
+    let names = usage.keys()
+    names.sort_by({ a, b =>
+        let x = usage.lookup(a) ?? 0
+        let y = usage.lookup(b) ?? 0
+        if x == y { std.text.cmp(a, b) } else if x > y { .Less } else { .Greater }
+    })
+    if names.len() > 0 { out.push("\nTop Repos:\n") }
+    for i in 0..std.num.min(5, names.len()) {
+        out.push("  ")
+        std.text.push_pad_end(mut out, names[i], 30, std.text.Char(32))
+        out.push(" ${usage.lookup(names[i]) ?? 0}\n")
+    }
+    out.push("\n")
+    out
+}

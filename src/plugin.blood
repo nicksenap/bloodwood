@@ -1,0 +1,266 @@
+/// External commands: executables named `gw-<name>` in `~/.grove/plugins` or on `PATH`.
+namespace gw.plugin
+
+@derive(std.Json, Eq)
+pub struct Known { pub name: str, pub repo: str, pub description: str }
+
+/// The plugins `gw plugin search` knows, sorted by name.
+pub fn registry() -> Vec<Known> {
+    [
+        Known { name: "code", repo: "igor-kupczynski/gw-code", description: "Generate a multi-folder editor workspace and open it in VS Code or a compatible editor" },
+        Known { name: "dispatch", repo: "nicksenap/gw-dispatch", description: "Create a workspace and start a coding agent there with an initial prompt" },
+    ]
+}
+
+pub fn search(term: str) -> Vec<Known> {
+    let low = std.text.lower(term.trim())
+    let out: Vec<Known> = []
+    for k in registry() { if std.text.lower("${k.name} ${k.repo} ${k.description}").contains(low) { out.push(k.clone()) } }
+    out
+}
+
+@derive(std.Json, Eq)
+pub struct Installed { pub name: str, pub path: str }
+
+/// Where an installed plugin came from.
+@derive(std.Json)
+priv struct Origin { repo: str = "", version: str = "" }
+
+pub fn dir() -> str needs { gw.User } { std.path.join(gw.grove_dir(), "plugins") }
+priv fn origin_path(name: str) -> str needs { gw.User } { std.path.join(dir(), ".gw-$name.json") }
+
+priv fn check_name(name: str) fails { gw.Error } {
+    let ok = name.len() > 0 && name.len() <= 64 && std.text.is_ascii_alnum(name.byte(0))
+    if ok { for i in 0..name.len() { let c = name.byte(i); if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') { ok = false } } }
+    if !ok { fail gw.Error { msg: "invalid plugin name ${std.text.fmt_quoted(name)}" } }
+}
+
+priv fn stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() }
+
+priv fn runnable(path: str) -> bool needs { std.sys.Fs } {
+    if stat(path) is .Some(s) { s.kind is .File && s.mode & 0o111 != 0 } else { false }
+}
+
+/// The executable for `name`, from the plugins directory first.
+pub fn find(name: str) -> Option<str> needs { std.sys.Fs, gw.User } {
+    if (try check_name(name)) is .Err(_) { return .None }
+    let own = std.path.join(dir(), "gw-$name")
+    if stat(own) is .Some(s) && !(s.kind is .Dir) { return .Some(own) }
+    for d in gw.User.var("PATH").split(":") {
+        let p = std.path.join(d, "gw-$name")
+        if d.len() > 0 && runnable(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// The environment a plugin runs in.
+pub fn environment() -> Vec<str> needs { std.sys.Fs, gw.User } {
+    let extra: Vec<(str, str)> = [("GROVE_DIR", gw.grove_dir()), ("GROVE_CONFIG", gw.config.path())]
+    // With an unreadable config the state file is unknown, so GROVE_STATE stays unset.
+    if (try gw.config.dirs()) is .Ok(d) {
+        extra.push(("GROVE_STATE", gw.state.file(d.state)))
+        let here: Option<gw.models.Workspace> = try { gw.state.containing(gw.state.load(d.state)?, gw.workspace.cwd()?) } catch { gw.Error { .. } => .None }
+        if here is .Some(w) { extra.push(("GROVE_WORKSPACE", w.name.clone())) }
+    }
+    let out: Vec<str> = []
+    for v in gw.User.vars() {
+        let replaced = false
+        for e in extra { if v.starts_with("${e.0}=") { replaced = true } }
+        if !replaced { out.push(v.clone()) }
+    }
+    for e in extra { out.push("${e.0}=${e.1}") }
+    out
+}
+
+pub fn list() -> Vec<Installed> needs { std.sys.Fs, gw.User } {
+    let out: Vec<Installed> = []
+    for n in gw.workspace.sorted_names(dir()) {
+        let path = std.path.join(dir(), n)
+        if n.starts_with("gw-") && runnable(path) { out.push(Installed { name: n[3..n.len()].clone(), path }) }
+    }
+    out
+}
+
+pub fn remove(name: str) needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    check_name(name)?
+    let path = std.path.join(dir(), "gw-$name")
+    if gw.workspace.missing(path) { fail gw.Error { msg: "plugin ${std.text.fmt_quoted(name)} is not installed" } }
+    std.sys.Fs.remove(origin_path(name)) ?? ()
+    try { std.sys.Fs.remove(path)? } catch { e => fail gw.io_error("remove", e) }
+}
+
+@derive(std.Json)
+priv struct Asset { name: str = "", browser_download_url: str = "" }
+
+@derive(std.Json)
+priv struct Release { tag_name: str = "", @std.Json(default: true) assets: Vec<Asset> }
+
+/// `owner/repo` parts of an install argument, looking a bare name up in the registry.
+pub fn parse_repo(arg: str) -> (str, str) fails { gw.Error } {
+    let full = arg.clone()
+    if !arg.contains("/") {
+        full = ""
+        for k in registry() { if k.name == arg { full = k.repo.clone() } }
+        if full.len() == 0 { fail gw.Error { msg: "unknown plugin ${std.text.fmt_quoted(arg)}; use owner/repo, or see: gw plugin search" } }
+    }
+    for p in ["https://", "http://", "github.com/"] { full = std.text.strip_prefix(full, p) ?? full.clone() }
+    full = std.text.strip_suffix(full, "/") ?? full.clone()
+    let parts = full.split("/")
+    // The parts go into URLs and file names, so accept only what GitHub allows in them.
+    let ok = parts.len() == 2 && gw.config.is_bare(parts[0].replace(".", "")) && gw.config.is_bare(parts[1].replace(".", ""))
+    if !ok { fail gw.Error { msg: "invalid repo format ${std.text.fmt_quoted(full)} (expected owner/repo or github.com/owner/repo)" } }
+    (parts[0].clone(), parts[1].clone())
+}
+
+/// Fetches over HTTPS with curl. Blood's own TLS is not audited, and this installs executables.
+/// The token goes through stdin so other users cannot read it from the process list.
+priv fn fetch(url: str, seconds: u64, limit: u64, args: Vec<str>) -> str needs { std.sys.Process, gw.User } fails { gw.Error } {
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "-sSL", "--proto", "=https", "--max-time", "$seconds", "--max-filesize", "$limit", "-A", "grove-plugin-installer", "-K", "-"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.args.push("--")
+    cmd.args.push(url.clone())
+    let token = gw.User.var("GITHUB_TOKEN")
+    let config: str = if token.len() > 0 && !token.contains("\"") && !token.contains("\n") { "header = \"Authorization: Bearer $token\"\n" } else { "" }
+    let out = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        // If curl quits early its exit status says why, not this write.
+        child.write_all(config) ?? ()
+        std.sys.IoChild.close(move child)?
+    } catch { e => fail gw.Error { msg: "running curl: $e" } }
+    if !(out.status is .Code { code: 0 }) { fail gw.Error { msg: if out.stderr.trim().len() > 0 { out.stderr.trim() } else { "curl: ${gw.hooks.exit_text(out.status)}" } } }
+    out.stdout
+}
+
+/// The operating system and processor, as release files name them.
+priv fn platform() -> (str, str) needs { gw.git.Git } {
+    let machine = (gw.git.Git.tool("uname", "/", ["-m"]) ?? "").trim()
+    (if std.os.target() is .MacOs { "darwin" } else { "linux" }, match machine { "x86_64" => "amd64", "aarch64" => "arm64", _ => machine.clone() })
+}
+
+/// The release file for this machine.
+pub fn pick_asset(names: Vec<str>, os: str, arch: str) -> Option<u64> {
+    for i in 0..names.len() { if std.text.lower(names[i]).contains("_${os}_$arch.tar.gz") { return .Some(i) } }
+    for i in 0..names.len() {
+        let n = std.text.lower(names[i])
+        if n.contains(os) && n.contains(arch) && n.ends_with(".tar.gz") { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_release(owner: str, repo: str) -> Release needs { std.sys.Process, gw.User, gw.git.Git } fails { gw.Error } {
+    // The releases page has no rate limit for anonymous users, unlike the API.
+    let head: Vec<str> = ["-I", "-o", "/dev/null", "-w", "%{http_code} %{url_effective}"]
+    let web = "https://github.com/$owner/$repo/releases"
+    let (os, arch) = platform()
+    let page = fetch("$web/latest", 15, 1_048_576, head) ?? ""
+    if (try std.text.split_once(page, "/releases/tag/")) is .Ok(p) && page.starts_with("200 ") && p.after.len() > 0 {
+        let tag = p.after.clone()
+        let name = "${repo}_${std.text.strip_prefix(tag, "v") ?? tag.clone()}_${os}_$arch.tar.gz"
+        let base = "$web/download/$tag"
+        if (fetch("$base/$name", 15, 268_435_456, head) ?? "").starts_with("200 ") {
+            return Release { tag_name: tag, assets: [Asset { name: name.clone(), browser_download_url: "$base/$name" }, Asset { name: "checksums.txt", browser_download_url: "$base/checksums.txt" }] }
+        }
+    }
+    let text = try { fetch("https://api.github.com/repos/$owner/$repo/releases/latest", 15, 1_048_576, ["-f"])? } catch {
+        e => fail gw.Error { msg: if e.msg.contains("404") { "repository $owner/$repo not found or has no releases" } else { e.msg } },
+    }
+    try { std.json.decode<Release>(text)? } catch { _ => fail gw.Error { msg: "parsing release response" } }
+}
+
+/// The bytes of the regular file called `name` in a `.tar.gz`.
+pub fn extract(archive: [u8], name: str) -> Vec<u8> fails { gw.Error } {
+    let tar_bytes = try { std.compress.gzip.decompress(archive, 536_870_912)? } catch { _ => fail gw.Error { msg: "decompressing: not a valid gzip file" } }
+    let r = tar.Reader.new()
+    r.push(tar_bytes.view_of())
+    r.finish()
+    let out = std.bytes.Bytes.new()
+    let wanted = false
+    try {
+        loop {
+            match r.next()? {
+                .Entry { header } => wanted = header.kind is .Regular && gw.workspace.base(header.path) == name,
+                .Data { at, len } => if wanted { out.push_bytes(r.buffer()[at..at + len]) },
+                .EntryEnd => if wanted { return std.bytes.Bytes.into_vec(move out) },
+                .NeedMore | .End => break,
+            }
+        }
+    } catch { _ => fail gw.Error { msg: "reading tar: damaged archive" } }
+    fail gw.Error { msg: "binary ${std.text.fmt_quoted(name)} not found in archive" }
+}
+
+/// The SHA-256 that `sums`, in `sha256sum` form, gives for `name`.
+pub fn expected_sum(sums: str, name: str) -> Option<str> {
+    for line in sums.lines() {
+        let f = std.text.split_whitespace(line)
+        if f.len() == 2 && f[0].len() == 64 && f[1] == name { return .Some(f[0].clone()) }
+    }
+    .None
+}
+
+/// Installs the latest release of `arg`, checking it against the release's checksums if it has them.
+pub fn install(arg: str) needs { gw.App } fails { gw.Error } {
+    let (owner, repo) = parse_repo(arg)?
+    let name = std.text.strip_prefix(repo, "gw-") ?? repo.clone()
+    check_name(name)?
+    let release = try { find_release(owner, repo)? } catch { e => fail gw.Error { msg: "fetching release for $owner/$repo: ${e.msg}" } }
+    let (os, arch) = platform()
+    let names: Vec<str> = [a.name.clone() for a in release.assets]
+    let .Some(i) = pick_asset(names, os, arch) else {
+        fail gw.Error { msg: "no asset found for $os/$arch in release ${release.tag_name}\navailable: ${std.text.join(names, ", ")}" }
+    }
+    let asset = release.assets[i].clone()
+    if !asset.browser_download_url.starts_with("https://") { fail gw.Error { msg: "asset URL is not HTTPS: ${asset.browser_download_url}" } }
+    let sum: Option<str> = .None
+    for a in release.assets {
+        if a.name == "checksums.txt" { sum = expected_sum(fetch(a.browser_download_url, 15, 65536, ["-f"]) ?? "", asset.name) }
+    }
+    let temp = std.path.join(dir(), ".download-${std.sys.Clock.wall().ns}")
+    let dest = std.path.join(dir(), "gw-$name")
+    defer std.sys.Fs.remove(temp) ?? ()
+    try {
+        std.sys.Fs.make_dir_all(dir())?
+        let _ = fetch(asset.browser_download_url, 120, 268_435_456, ["-f", "-o", temp.clone()])?
+        let bytes = std.sys.Fs.read(temp)?
+        if sum is .Some(want) {
+            let digest = std.crypto.sha256(bytes.view_of())
+            let hex: Vec<u8> = []
+            for b in digest { hex.push(b) }
+            let got = std.text.to_hex(hex)
+            if got != std.text.lower(want) { fail gw.Error { msg: "checksum mismatch for ${asset.name}:\n  expected: $want\n  got:      $got" } }
+        }
+        let program = extract(bytes.view_of(), "gw-$name")?
+        let file = std.sys.AtomicFile.create(dest, 0o755)?
+        if (try std.sys.AtomicFile.write_all(file, program.view_of())) is .Err(e) {
+            std.sys.AtomicFile.abort(move file)
+            fail gw.io_error("write", e)
+        }
+        std.sys.AtomicFile.commit(move file)?
+        std.sys.Fs.write_atomic(origin_path(name), std.json.encode(Origin { repo: "$owner/$repo", version: release.tag_name.clone() }))?
+    } catch {
+        gw.Error { msg } => fail gw.Error { msg: "downloading ${asset.name}: $msg" },
+        std.sys.IoError { kind, path } => fail gw.Error { msg: "downloading ${asset.name}: ${std.sys.io(kind, path)}" },
+    }
+    gw.console.success("Installed $name ${release.tag_name} → $dest")
+}
+
+priv fn origin(name: str) -> Option<str> needs { std.sys.Fs, gw.User } {
+    let .Ok(bytes) = try std.sys.Fs.read(origin_path(name)) else { return .None }
+    match try std.json.decode<Origin>(std.text.from_utf8_lossy(bytes.view_of())) { .Ok(o) => .Some(o.repo.clone()), .Err(_) => .None }
+}
+
+/// Reinstalls `name`, or with an empty name every plugin gw installed.
+pub fn upgrade(name: str) needs { gw.App } fails { gw.Error } {
+    if name.len() > 0 {
+        check_name(name)?
+        let .Some(repo) = origin(name) else { fail gw.Error { msg: "plugin ${std.text.fmt_quoted(name)} has no install metadata — reinstall with: gw plugin install <repo>" } }
+        install(repo)?
+        return
+    }
+    let done: u64 = 0
+    for p in list() {
+        let .Some(repo) = origin(p.name) else { continue }
+        match try install(repo) { .Ok(_) => done += 1, .Err(e) => gw.console.warning("${p.name}: ${e.msg}") }
+    }
+    if done == 0 { gw.console.info("No plugins to upgrade") }
+}

@@ -1,0 +1,142 @@
+/// Shared pieces: the one error type commands report, facts about the user's environment, and
+/// styled messages on stderr.
+namespace gw
+
+/// A failure with the message the user sees.
+@derive(Show, Eq)
+pub struct Error { pub msg: str }
+
+pub fn io_error(what: str, e: std.sys.IoError) -> Error {
+    Error { msg: "$what ${e.path}: ${std.text.lower(e.kind.message())}" }
+}
+
+/// The environment and global switches, read once at startup so parallel tasks can use them.
+pub shareable service User {
+    fn home() -> str
+    /// The value of an environment variable, or `""`.
+    fn var(name: str) -> str
+    /// Every variable as `NAME=value`.
+    fn vars() -> Vec<str>
+    fn hooks_off() -> bool
+}
+
+pub layer User.Of(home: str, vars: Vec<str>, hooks_off: bool): User {
+    fn home() -> str { home.clone() }
+    fn var(name: str) -> str {
+        let key = "$name="
+        for v in vars { if v.starts_with(key) { return v[key.len()..v.len()].clone() } }
+        ""
+    }
+    fn vars() -> Vec<str> { vars.clone() }
+    fn hooks_off() -> bool { hooks_off }
+}
+
+/// What nearly every command needs from the outside.
+pub bundle App = { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, User, gw.log.Log, gw.git.Git }
+
+pub fn grove_dir() -> str needs { User } { std.path.join(User.home(), ".grove") }
+
+/// `path` with the home directory shortened to `~`.
+pub fn abbreviate(path: str) -> str needs { User } {
+    let home = User.home()
+    if home.len() == 0 { return path.clone() }
+    let .Ok(at) = try path.find(home) else { return path.clone() }
+    "${path[0..at]}~${path[at + home.len()..path.len()]}"
+}
+
+namespace gw.console
+
+priv fn color_wanted() -> bool needs { gw.User } { gw.User.var("NO_COLOR").len() == 0 }
+
+/// Whether to style what goes to stderr.
+pub fn colored() -> bool needs { std.sys.Stdio, gw.User } { std.sys.Stdio.is_tty(2) && color_wanted() }
+
+/// One line of stdin, without its line ending.
+priv fn read_line() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        // One byte at a time, so a later prompt still finds its own line.
+        let n = std.sys.Stdio.read_in_max(mut buf, 1) ?? 0
+        if n == 0 || buf.view_of()[buf.len() - 1] == '\n' { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of()).trim()
+}
+
+priv fn ask(question: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(question) ?? () }
+
+/// A yes/no question where plain Enter means no.
+pub fn confirm(question: str) -> bool needs { std.sys.Stdio } {
+    ask("$question [y/N] ")
+    let answer = std.text.lower(read_line())
+    answer == "y" || answer == "yes"
+}
+
+pub fn prompt(label: str, default: str) -> str needs { std.sys.Stdio } {
+    ask(if default.len() > 0 { "$label [$default]: " } else { "$label: " })
+    let answer = read_line()
+    if answer.len() == 0 { default.clone() } else { answer }
+}
+
+priv fn say(code: str, label: str, msg: str) needs { std.sys.Stdio, gw.User } {
+    if std.sys.Stdio.is_tty(2) && color_wanted() {
+        std.sys.Stdio.eprintln("\u{1b}[${code}m$label\u{1b}[0m $msg")
+    } else {
+        std.sys.Stdio.eprintln("$label $msg")
+    }
+}
+
+pub fn error(msg: str) needs { std.sys.Stdio, gw.User } { say("1;31", "error:", msg) }
+pub fn success(msg: str) needs { std.sys.Stdio, gw.User } { say("1;32", "ok:", msg) }
+pub fn warning(msg: str) needs { std.sys.Stdio, gw.User } { say("1;33", "warn:", msg) }
+
+pub fn info(msg: str) needs { std.sys.Stdio, gw.User } {
+    if std.sys.Stdio.is_tty(2) && color_wanted() {
+        std.sys.Stdio.eprintln("\u{1b}[2m$msg\u{1b}[0m")
+    } else {
+        std.sys.Stdio.eprintln(msg)
+    }
+}
+
+namespace gw.log
+
+/// The flight recorder in `~/.grove/grove.log`.
+pub shareable service Log {
+    fn write(level: str, msg: str)
+    fn verbose() -> bool
+}
+
+pub const MAX_SIZE: u64 = 1_048_576
+
+/// Appends to `path`, keeping three rotated backups. Logging never fails a command.
+pub layer Log.File(path: str, verbose: bool): Log needs { std.sys.Fs, std.sys.Clock } {
+    fn write(level: str, msg: str) {
+        let _ = try append(path, level, msg)
+    }
+    fn verbose() -> bool { verbose }
+}
+
+pub layer Log.Off: Log {
+    fn write(_level: str, _msg: str) {}
+    fn verbose() -> bool { false }
+}
+
+priv fn append(path: str, level: str, msg: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let stamp = std.time.format_civil(std.time.local(std.sys.Clock.wall())?, "%Y-%m-%d %H:%M:%S")
+    let fd = std.sys.Fs.open(path, .Append)?
+    let size: u64 = 0
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$stamp $level - $msg\n")?
+        size = std.sys.Fs.size(fd)?
+    }
+    if size > MAX_SIZE {
+        let _ = try std.sys.Fs.remove("$path.3")
+        let _ = try std.sys.Fs.rename("$path.2", "$path.3")
+        let _ = try std.sys.Fs.rename("$path.1", "$path.2")
+        std.sys.Fs.rename(path, "$path.1")?
+    }
+}
+
+pub fn info(msg: str) needs { Log } { Log.write("INFO", msg) }
+pub fn warn(msg: str) needs { Log } { Log.write("WARN", msg) }
+pub fn error(msg: str) needs { Log } { Log.write("ERROR", msg) }

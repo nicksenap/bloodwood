@@ -1,0 +1,346 @@
+/// Thin wrappers around the `git` command.
+namespace gw.git
+
+/// A `git` run that failed, with what git printed.
+pub struct Failed { pub cmd: str, pub output: str }
+
+pub fn Failed.message(e: Failed) -> str { "git ${e.cmd}: ${e.output}" }
+
+pub shareable service Git {
+    /// Runs git in `dir` and returns its trimmed output, stdout and stderr together.
+    fn run(dir: str, args: Vec<str>) -> str fails { Failed }
+    /// Runs another tool in `dir`, returning its stdout when it is installed and succeeds.
+    fn tool(program: str, dir: str, args: Vec<str>) -> Option<str>
+}
+
+priv fn is_auth_error(output: str) -> bool {
+    let low = std.text.lower(output)
+    low.contains("permission denied (publickey") || low.contains("host key verification failed") || low.contains("terminal prompts disabled")
+}
+
+pub layer Git.Live(env: Vec<str>): Git needs { std.sys.Process, std.sys.Clock, gw.log.Log } {
+    fn run(dir: str, args: Vec<str>) -> str fails { Failed } {
+        let cmd = std.sys.command("git")
+        cmd.args = args.clone()
+        cmd.cwd = dir.clone()
+        cmd.env = .Some(env.clone())
+        cmd.stderr = .MergeStdout
+        let line = std.text.join(args, " ")
+        let start = std.sys.Clock.now()
+        let (ok, output) = try {
+            let out = std.sys.Process.run_status(cmd)?
+            (out.status is .Code { code: 0 }, out.stdout.trim())
+        } catch { _ => (false, "") }
+        if gw.log.Log.verbose() {
+            let took = (std.sys.Clock.now() - start) / 1_000_000
+            let verdict = if ok { "ok" } else { "error: ${redact(output).replace("\n", " | ")}" }
+            gw.log.Log.write("DEBUG", "git ${redact(line)} (dir=$dir) ${took}ms $verdict")
+        }
+        if ok { return output }
+        if is_auth_error(output) {
+            output.push("\n\nHint: Check your SSH keys or credentials. Run 'ssh -T git@github.com' to test your connection.")
+        }
+        fail Failed { cmd: line, output }
+    }
+
+    fn tool(program: str, dir: str, args: Vec<str>) -> Option<str> {
+        let cmd = std.sys.command(program)
+        cmd.args = args.clone()
+        cmd.cwd = dir.clone()
+        try { .Some(std.sys.Process.run(cmd)?.stdout) } catch { _ => .None }
+    }
+}
+
+/// `s` with credentials in URLs masked, since the log goes into bug reports.
+pub fn redact(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while (try s.find_from("://", at)) is .Ok(hit) {
+        let from = hit + 3
+        out.push(s[at..from])
+        at = from
+        let end = from
+        while end < s.len() && s.byte(end) != '/' && s.byte(end) != '@' && !std.text.is_ascii_space(s.byte(end)) { end += 1 }
+        if end > from && end < s.len() && s.byte(end) == '@' {
+            out.push("***")
+            at = end
+        }
+    }
+    out.push(s[at..s.len()])
+    out
+}
+
+pub fn status(dir: str) -> str needs { Git } fails { Failed } { Git.run(dir, ["status", "--short"])? }
+
+pub fn current_branch(dir: str) -> str needs { Git } fails { Failed } { Git.run(dir, ["branch", "--show-current"])? }
+
+/// The branch `origin` calls its default, else `main` or `master` when origin has one.
+pub fn default_branch(repo: str) -> Option<str> needs { Git } {
+    if (try Git.run(repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "--short"])) is .Ok(out) {
+        return .Some(match try std.text.split_once(out, "/") { .Ok(p) => p.after.clone(), .Err(_) => out.clone() })
+    }
+    for b in ["main", "master"] {
+        if (try Git.run(repo, ["rev-parse", "--verify", "refs/remotes/origin/$b"])) is .Ok(_) { return .Some(b.clone()) }
+    }
+    .None
+}
+
+/// The repo's `.grove.toml`, or `.None` without one.
+pub fn repo_config(repo: str) -> Option<gw.models.RepoConfig> needs { std.sys.Fs } fails { gw.Error } {
+    let path = std.path.join(repo, ".grove.toml")
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, path } => fail gw.io_error("open", std.sys.io(kind, path)),
+        std.Malformed { .. } => fail gw.Error { msg: "parsing $path: not valid UTF-8" },
+    }
+    .Some(gw.config.parse_repo(text, path)?)
+}
+
+/// The remote branch a repo's work is based on, such as `origin/main`.
+pub fn base_branch(repo: str) -> Option<str> needs { Git, std.sys.Fs } {
+    if (try repo_config(repo)) is .Ok(.Some(cfg)) && cfg.base_branch.len() > 0 { return .Some("origin/${cfg.base_branch}") }
+    match default_branch(repo) { .Some(b) => .Some("origin/$b"), .None => .None }
+}
+
+@derive(Copy)
+pub struct Drift { pub ahead: u64, pub behind: u64 }
+
+pub fn drift(dir: str, upstream: str) -> Option<Drift> needs { Git } {
+    let .Ok(out) = try Git.run(dir, ["rev-list", "--left-right", "--count", "$upstream...HEAD"]) else { return .None }
+    let parts = std.text.split_whitespace(out)
+    if parts.len() != 2 { return .None }
+    try { .Some(Drift { behind: std.num.parse_u64(parts[0])?, ahead: std.num.parse_u64(parts[1])? }) } catch { _ => .None }
+}
+
+/// A pull or merge request, in GitHub's words.
+@derive(std.Json, Eq)
+pub struct PullRequest {
+    pub number: i64 = 0
+    pub state: str = ""
+    @std.Json(rename: "reviewDecision")
+    pub review: str = ""
+}
+
+@derive(std.Json)
+priv struct MergeRequest { iid: i64 = 0, state: str = "" }
+
+priv fn gitlab(dir: str) -> Option<PullRequest> needs { Git } {
+    let .Some(out) = Git.tool("glab", dir, ["mr", "view", "--output", "json"]) else { return .None }
+    let .Ok(mr) = try std.json.decode<MergeRequest>(out) else { return .None }
+    let state = std.text.upper(mr.state)
+    .Some(PullRequest { number: mr.iid, state: if state == "OPENED" { "OPEN" } else { state } })
+}
+
+pub fn pull_request(dir: str) -> Option<PullRequest> needs { Git } {
+    let remote = Git.run(dir, ["remote", "get-url", "origin"]) ?? ""
+    let on_gitlab = remote.contains("gitlab")
+    if on_gitlab && gitlab(dir) is .Some(pr) { return .Some(pr) }
+    if Git.tool("gh", dir, ["pr", "view", "--json", "number,state,reviewDecision"]) is .Some(out) {
+        if (try std.json.decode<PullRequest>(out)) is .Ok(pr) { return .Some(pr) }
+    }
+    if on_gitlab { .None } else { gitlab(dir) }
+}
+
+/// Whether git accepts `args` in `dir`.
+priv fn holds(dir: str, args: Vec<str>) -> bool needs { Git } { (try Git.run(dir, args)) is .Ok(_) }
+
+pub fn is_repo(dir: str) -> bool needs { Git } { holds(dir, ["rev-parse", "--git-dir"]) }
+pub fn branch_exists(repo: str, branch: str) -> bool needs { Git } { holds(repo, ["rev-parse", "--verify", "refs/heads/$branch"]) }
+pub fn remote_branch_exists(repo: str, branch: str) -> bool needs { Git } { holds(repo, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/$branch"]) }
+pub fn fetch(repo: str) needs { Git } fails { Failed } { let _ = Git.run(repo, ["fetch", "--all", "--quiet"])? }
+pub fn remote_url(dir: str) -> str needs { Git } { Git.run(dir, ["remote", "get-url", "origin"]) ?? "" }
+
+/// Creates `branch` without the start point's upstream: a branch from origin/main that tracked
+/// origin/main could push to main.
+pub fn create_branch(repo: str, branch: str, start: str) needs { Git } fails { Failed } {
+    let _ = Git.run(repo, ["branch", "--no-track", branch.clone(), start.clone()])?
+}
+
+/// The local names of every branch that may be a repo's base.
+pub fn base_names(repo: str) -> Vec<str> needs { Git, std.sys.Fs } fails { gw.Error } {
+    let out: Vec<str> = []
+    if repo_config(repo)? is .Some(cfg) && cfg.base_branch.len() > 0 { out.push(cfg.base_branch.clone()) }
+    if default_branch(repo) is .Some(b) { out.push(b.clone()) }
+    if out.len() == 0 { for b in ["main", "master"] { if branch_exists(repo, b) { out.push(b.clone()) } } }
+    if out.len() == 0 { fail gw.Error { msg: "no base_branch in .grove.toml, no origin default branch and no local main or master" } }
+    out
+}
+
+/// What became of a branch asked to be deleted.
+pub enum Deletion { Deleted, Kept(str), Failed(str) }
+
+/// Deletes a local branch, but never a base branch, and never when the base cannot be told.
+pub fn delete_branch(repo: str, branch: str, force: bool) -> Deletion needs { Git, std.sys.Fs } {
+    match try base_names(repo) {
+        .Err(e) => return .Kept("branch kept: cannot resolve the base branch of $repo: ${e.msg}"),
+        .Ok(names) => if names.contains(branch) { return .Kept("branch kept: $branch is the base branch of $repo") },
+    }
+    match try Git.run(repo, ["branch", if force { "-D" } else { "-d" }, branch.clone()]) {
+        .Ok(_) => .Deleted,
+        .Err(e) => .Failed(e.message()),
+    }
+}
+
+pub struct Worktree { pub path: str, pub branch: str }
+
+pub fn worktrees(repo: str) -> Vec<Worktree> needs { Git } fails { Failed } {
+    let out: Vec<Worktree> = []
+    for line in Git.run(repo, ["worktree", "list", "--porcelain"])?.lines() {
+        if line.starts_with("worktree ") {
+            out.push(Worktree { path: line["worktree ".len()..line.len()].clone(), branch: "" })
+        } else if line.starts_with("branch refs/heads/") && out.len() > 0 {
+            out[out.len() - 1].branch = line["branch refs/heads/".len()..line.len()].clone()
+        }
+    }
+    out
+}
+
+pub fn worktree_add(repo: str, path: str, branch: str) needs { Git } fails { Failed } {
+    let _ = Git.run(repo, ["worktree", "add", path.clone(), branch.clone()])?
+}
+
+/// Checks out the existing remote branch `branch` on a new local branch that tracks it.
+pub fn worktree_track(repo: str, path: str, branch: str) needs { Git } fails { Failed } {
+    let _ = Git.run(repo, ["worktree", "add", "--track", "-b", branch.clone(), path.clone(), "origin/$branch"])?
+}
+
+pub fn worktree_remove(repo: str, path: str, force: bool) needs { Git } fails { Failed } {
+    let args: Vec<str> = ["worktree", "remove", path.clone()]
+    if force { args.push("--force") }
+    let _ = Git.run(repo, args)?
+}
+
+pub fn worktree_prune(repo: str) needs { Git } fails { Failed } { let _ = Git.run(repo, ["worktree", "prune", "--expire=now"])? }
+pub fn worktree_repair(repo: str, path: str) needs { Git } fails { Failed } { let _ = Git.run(repo, ["worktree", "repair", path.clone()])? }
+
+pub fn switch(dir: str, branch: str, discard: bool) needs { Git } fails { Failed } {
+    let args: Vec<str> = ["switch", "-q"]
+    if discard { args.push("--discard-changes") }
+    args.push("--")
+    args.push(branch.clone())
+    let _ = Git.run(dir, args)?
+}
+
+@derive(Eq)
+pub struct LocalBranch { pub name: str, pub gone: bool, pub head: bool }
+
+pub fn local_branches(repo: str) -> Vec<LocalBranch> needs { Git } fails { Failed } {
+    let out: Vec<LocalBranch> = []
+    // A leading mark keeps the output's trimming away from the last, often blank, field.
+    let text = Git.run(repo, ["for-each-ref", "refs/heads", "--format=%(refname:short)%09%(upstream:track)%09%(HEAD)%09."])?
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() == 4 { out.push(LocalBranch { name: f[0].clone(), gone: f[1] == "[gone]", head: f[2] == "*" }) }
+    }
+    out
+}
+
+pub fn merged_branches(repo: str, base: str) -> Vec<str> needs { Git } fails { Failed } {
+    [l.trim() for l in Git.run(repo, ["branch", "--format=%(refname:short)", "--merged", base.clone()])?.lines()]
+}
+
+/// Refuses names git does not accept. Runs in `/`, since inside a repo git expands `@{-1}`.
+pub fn check_branch_name(name: str) needs { Git } fails { gw.Error } {
+    let bad = "invalid branch name ${std.text.fmt_quoted(name)}"
+    if name.starts_with("-") { fail gw.Error { msg: bad } }
+    if (try Git.run("/", ["check-ref-format", "--branch", name.clone()])) is .Err(e) {
+        fail gw.Error { msg: if e.output.contains("is not a valid branch name") { bad } else { "checking branch name ${std.text.fmt_quoted(name)}: ${e.message()}" } }
+    }
+}
+
+priv fn without(s: str, prefix: str, suffix: str) -> str {
+    let a = std.text.strip_prefix(s, prefix) ?? s.clone()
+    std.text.strip_suffix(a, suffix) ?? a.clone()
+}
+
+/// `owner/repo` from an SSH or HTTPS URL, or `""`.
+pub fn remote_name(url: str) -> str {
+    let u = url.trim()
+    let path: str = if u.contains("://") {
+        let rest = (std.text.split_once(u, "://") ?? std.text.Pair { before: "", after: "" }).after
+        match try std.text.split_once(rest, "/") { .Ok(p) => p.after.clone(), .Err(_) => return "" }
+    } else {
+        match try std.text.split_once(u, ":") { .Ok(p) => p.after.clone(), .Err(_) => return "" }
+    }
+    without(path, "/", ".git")
+}
+
+pub fn is_url(s: str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://") || s.starts_with("file://")
+        || (s.contains(":") && !s.contains("://") && s.contains("@"))
+}
+
+/// The folder name git would clone `url` into.
+pub fn url_name(url: str) -> str {
+    let u = without(without(url.trim(), "", "/"), "", ".git")
+    let cut = std.text.rskip_bytes(u, u.len(), { c => c != '/' && c != ':' })
+    u[cut..u.len()].clone()
+}
+
+/// One spelling for every URL of the same repository, or `""` when it is not a remote.
+pub fn identity(url: str) -> str needs { std.sys.Fs } {
+    let u = url.trim()
+    if !u.contains("://") {
+        let .Ok(at) = try std.text.split_once(u, "@") else { return "" }
+        let .Ok(p) = try std.text.split_once(at.after, ":") else { return "" }
+        return network(p.before, p.after)
+    }
+    let .Ok(p) = try std.text.split_once(u, "://") else { return "" }
+    if p.before == "file" { return "file:${gw.state.resolved(std.path.normalize(p.after))}" }
+    match p.before { "http" | "https" | "ssh" | "git" => {}, _ => return "" }
+    let .Ok(rest) = try std.text.split_once(p.after, "/") else { return "" }
+    let host = match try std.text.rsplit_once(rest.before, "@") { .Ok(h) => h.after.clone(), .Err(_) => rest.before.clone() }
+    network(host, rest.after)
+}
+
+priv fn network(host: str, path: str) -> str {
+    let p = without(std.text.trim_matches(path, "/"), "", ".git")
+    if host.len() == 0 || p.len() == 0 { "" } else { "${std.text.lower(host)}/$p" }
+}
+
+pub struct Cloned { pub path: str, pub name: str }
+
+/// Clones `url` under `dir`, or accepts a clone of the same remote that is already there.
+pub fn clone(url: str, dir: str) -> Cloned needs { Git, std.sys.Fs, std.sys.Clock, gw.log.Log } fails { gw.Error } {
+    let name = url_name(url)
+    if name.len() == 0 { fail gw.Error { msg: "cannot determine repo name from URL: $url" } }
+    if name == "." || name == ".." || name.contains("\\") { fail gw.Error { msg: "unsafe repo name derived from URL: ${std.text.fmt_quoted(name)}" } }
+    let dest = std.path.join(dir, name)
+    if std.sys.Fs.exists(dest) ?? false {
+        check_clone(dest, name, url)?
+        return Cloned { path: dest, name }
+    }
+    let last: str = ""
+    for attempt in 1..=3 {
+        // Clone beside the final name, so a failed clone never looks like a repo.
+        let temp = std.path.join(dir, ".grove-clone-$name-${std.sys.Clock.wall().ns}")
+        match try Git.run(dir, ["clone", url.clone(), temp.clone()]) {
+            .Ok(_) => {
+                if (try std.sys.Fs.rename(temp, dest)) is .Ok(_) { return Cloned { path: dest, name } }
+                std.sys.Fs.remove_tree(temp) ?? ()
+                check_clone(dest, name, url)?
+                return Cloned { path: dest, name }
+            },
+            .Err(e) => {
+                std.sys.Fs.remove_tree(temp) ?? ()
+                last = e.message()
+                if is_auth_error(e.output) { break }
+            },
+        }
+        if attempt < 3 {
+            gw.log.warn("clone ${redact(url)} failed (attempt $attempt/3), retrying: ${redact(last)}")
+            std.sys.Clock.sleep(std.time.seconds(attempt.to_i64()))
+        }
+    }
+    fail gw.Error { msg: "cloning $url: $last" }
+}
+
+priv fn check_clone(dest: str, name: str, url: str) needs { Git, std.sys.Fs } fails { gw.Error } {
+    if !is_repo(dest) { fail gw.Error { msg: "directory $dest already exists but is not a git repo" } }
+    let found = remote_url(dest)
+    if found.len() == 0 { fail gw.Error { msg: "directory $name already exists but has no origin remote" } }
+    let id = identity(url)
+    if found != url && (id.len() == 0 || identity(found) != id) {
+        fail gw.Error { msg: "directory $name already exists but points to $found, not $url" }
+    }
+}

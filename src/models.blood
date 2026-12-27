@@ -1,0 +1,82 @@
+/// Records Grove stores. `Workspace` is the `state.json` format shared with the Go `gw`.
+namespace gw.models
+
+@derive(std.Json, Eq)
+pub struct RepoWorktree {
+    pub repo_name: str = ""
+    pub source_repo: str = ""
+    pub worktree_path: str = ""
+    pub branch: str = ""
+    @std.Json(omit_empty: true)
+    pub preserve_branch: Option<bool> = .None
+}
+
+/// Where a workspace was seeded from, such as a pull request. Grove stores and shows it only.
+@derive(std.Json, Eq)
+pub struct Source {
+    pub provider: str = ""
+    pub url: str = ""
+    @std.Json(omit_empty: true)
+    pub r#ref: str = ""
+    @std.Json(omit_empty: true)
+    pub title: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Workspace {
+    pub name: str = ""
+    pub path: str = ""
+    pub branch: str = ""
+    pub created_at: str = ""
+    @std.Json(default: true)
+    pub repos: Vec<RepoWorktree>
+    @std.Json(omit_empty: true)
+    pub source: Option<Source> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct DoctorIssue {
+    pub workspace: str
+    pub repo: Option<str> = .None
+    pub issue: str
+    pub suggested_action: str
+}
+
+/// A lifecycle hook from `[hooks]`: a bare command, or a table with how to run it.
+@derive(Eq)
+pub struct Hook {
+    pub name: str
+    pub command: str = ""
+    pub description: str = ""
+    pub stream: bool = false
+    pub timeout: str = ""
+    pub on_failure: str = ""
+}
+
+@derive(Eq)
+pub struct Preset { pub name: str, pub repos: Vec<str> }
+
+/// `~/.grove/config.toml`.
+@derive(Eq)
+pub struct Config {
+    pub repo_dirs: Vec<str> = []
+    pub workspace_dir: str = ""
+    pub state_dir: str = ""
+    pub presets: Vec<Preset> = []
+    pub hooks: Vec<Hook> = []
+    /// Whether the file has these tables, even empty, so saving keeps them.
+    pub preset_table: bool = false
+    pub hook_table: bool = false
+    /// The single-directory key of old configs, moved into `repo_dirs` on load.
+    pub repos_dir: str = ""
+}
+
+/// A repo's own `.grove.toml`. Plugins may add keys of their own.
+@derive(Eq)
+pub struct RepoConfig {
+    pub base_branch: str = ""
+    pub setup: Vec<str> = []
+    pub pre_sync: str = ""
+    pub post_sync: str = ""
+    pub teardown: str = ""
+}

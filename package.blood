@@ -1,0 +1,10 @@
+Package {
+    name: "gw"
+    version: "0.1.0"
+    entry: "gw.main"
+    ffi: .Some { value: Ffi { symbols: ["execve"] } }
+    deps: [
+        Dep { name: "tar", source: .Blood, caps: [] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,100 @@
+/// Workspace records in `state.json`, shared with the Go `gw`.
+namespace gw.state
+
+/// `json` with the characters Go's encoder escapes for HTML, so both programs write equal bytes.
+pub fn go_escaped(json: str) -> str {
+    json.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        .replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+pub fn file(dir: str) -> str { std.path.join(dir, "state.json") }
+
+/// A workspace as read, where Go also accepts `null` for the repo list.
+@derive(std.Json)
+priv struct Stored {
+    name: str = ""
+    path: str = ""
+    branch: str = ""
+    created_at: str = ""
+    repos: Option<Vec<gw.models.RepoWorktree>> = .None
+    source: Option<gw.models.Source> = .None
+}
+
+pub fn decode(text: str, path: str) -> Vec<gw.models.Workspace> fails { gw.Error } {
+    if text.trim().len() == 0 { return [] }
+    let stored = try { std.json.decode<Option<Vec<Stored>>>(text)? } catch {
+        _ => fail gw.Error { msg: "corrupt state file ($path). Run: gw doctor --fix" },
+    }
+    let out: Vec<gw.models.Workspace> = []
+    for s in stored ?? [] {
+        out.push(gw.models.Workspace {
+            name: s.name.clone(), path: s.path.clone(), branch: s.branch.clone(), created_at: s.created_at.clone(),
+            repos: s.repos.clone() ?? [], source: s.source.clone(),
+        })
+    }
+    out
+}
+
+pub fn load(dir: str) -> Vec<gw.models.Workspace> needs { std.sys.Fs } fails { gw.Error } {
+    let path = file(dir)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        std.sys.IoError { kind, path } => {
+            let e = gw.io_error("open", std.sys.io(kind, path))
+            fail gw.Error { msg: "reading state: ${e.msg}" }
+        },
+        std.Malformed { .. } => fail gw.Error { msg: "corrupt state file ($path). Run: gw doctor --fix" },
+    }
+    decode(text, path)?
+}
+
+pub fn find(all: Vec<gw.models.Workspace>, name: str) -> Option<gw.models.Workspace> {
+    for w in all { if w.name == name { return .Some(w.clone()) } }
+    .None
+}
+
+pub fn save(dir: str, all: Vec<gw.models.Workspace>) needs { std.sys.Fs } fails { gw.Error } {
+    let text = std.json.encode(all)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(file(dir), go_escaped(std.json.format_pretty(text) ?? text).trim_end())?
+    } catch { e => fail gw.io_error("write", e) }
+}
+
+/// Takes the lock that serializes state changes between gw processes. Closing it releases it.
+pub fn lock(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { gw.Error } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail gw.Error { msg: "creating state directory: $e" } }
+    let path = std.path.join(dir, "state.lock")
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)? } catch { e => fail gw.Error { msg: "opening state lock: $e" } }
+    let failed: str = try { std.sys.Fs.lock(fd, .Exclusive)?; "" } catch { e => "$e" }
+    if failed.len() > 0 {
+        std.sys.Fs.close_quiet(move fd)
+        fail gw.Error { msg: "locking state: $failed" }
+    }
+    fd
+}
+
+/// Swaps the record named `name` for `w`.
+pub fn replace(dir: str, name: str, w: gw.models.Workspace) needs { std.sys.Fs } fails { gw.Error } {
+    let all = load(dir)?
+    for i in 0..all.len() {
+        if all[i].name == name {
+            all[i] = w.clone()
+            save(dir, all)?
+            return
+        }
+    }
+    fail gw.Error { msg: "workspace $name not found" }
+}
+
+pub fn resolved(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+/// The workspace whose directory holds `path`, comparing with symlinks resolved.
+pub fn containing(all: Vec<gw.models.Workspace>, path: str) -> Option<gw.models.Workspace> needs { std.sys.Fs } {
+    let here = resolved(path)
+    for w in all {
+        let root = resolved(w.path)
+        if here == root || here.starts_with("$root/") { return .Some(w.clone()) }
+    }
+    .None
+}

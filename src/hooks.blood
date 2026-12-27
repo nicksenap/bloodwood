@@ -1,0 +1,222 @@
+/// Shell commands run for the user: the lifecycle hooks in `[hooks]`, and the setup, sync and
+/// teardown commands of a repo's `.grove.toml`.
+namespace gw.hooks
+
+/// Values for the placeholders in hook commands.
+pub struct Vars {
+    pub name: str = ""
+    pub path: str = ""
+    pub branch: str = ""
+    pub source_url: str = ""
+    pub source_ref: str = ""
+    pub source_title: str = ""
+}
+
+pub fn Vars.of(w: gw.models.Workspace) -> Vars {
+    let v = Vars { name: w.name.clone(), path: w.path.clone(), branch: w.branch.clone() }
+    if w.source is .Some(s) {
+        v.source_url = s.url.clone()
+        v.source_ref = s.r#ref.clone()
+        v.source_title = s.title.clone()
+    }
+    v
+}
+
+/// `s` as one shell word. An empty value stays empty, so an unused placeholder vanishes.
+pub fn shell_quoted(s: str) -> str { if s.len() == 0 { "" } else { "'${s.replace("'", "'\\''")}'" } }
+
+/// `command` with placeholders filled in. One pass, so a value holding `{path}` is not expanded.
+pub fn expand(command: str, v: Vars) -> str {
+    let pairs: Vec<(str, str)> = [
+        ("{name}", v.name.clone()), ("{path}", v.path.clone()), ("{branch}", v.branch.clone()),
+        ("{source_url}", v.source_url.clone()), ("{source_ref}", v.source_ref.clone()), ("{source_title}", v.source_title.clone()),
+    ]
+    let out: str = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < command.len() {
+        let hit = false
+        if command.byte(at) == '{' {
+            for p in pairs {
+                if std.text.matches_at(command, at, p.0) {
+                    out.push(command[from..at])
+                    out.push(shell_quoted(p.1))
+                    at += p.0.len()
+                    from = at
+                    hit = true
+                    break
+                }
+            }
+        }
+        if !hit { at += 1 }
+    }
+    out.push(command[from..command.len()])
+    out
+}
+
+/// A Go duration such as `90s`, `1h30m` or `1.5s`, in nanoseconds.
+pub fn duration(text: str) -> Option<u64> {
+    let units: Vec<(str, f64)> = [("ns", 1.0), ("us", 1e3), ("µs", 1e3), ("ms", 1e6), ("s", 1e9), ("m", 60e9), ("h", 3600e9)]
+    let total: f64 = 0.0
+    let at: u64 = 0
+    if text.len() == 0 { return .None }
+    while at < text.len() {
+        let end = std.text.skip_bytes(text, at, { c => std.text.is_ascii_digit(c) || c == '.' })
+        let .Ok(n) = try std.num.parse_f64(text[at..end]) else { return .None }
+        let stop = std.text.skip_bytes(text, end, { c => !std.text.is_ascii_digit(c) && c != '.' })
+        let unit = text[end..stop].clone()
+        let scale: f64 = 0.0
+        for u in units { if u.0 == unit { scale = u.1 } }
+        if scale == 0.0 { return .None }
+        total += n * scale
+        at = stop
+    }
+    if total > 9e18 { .None } else { .Some(total.to_u64()) }
+}
+
+pub fn exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit status $code",
+        .Signal { number: 9 } => "signal: killed",
+        .Signal { number: 15 } => "signal: terminated",
+        .Signal { number } => "signal: $number",
+        .Unknown => "unknown exit",
+    }
+}
+
+/// Runs a repo's own shell command in `dir`, returning what went wrong. `loud` shows its output.
+pub fn shell(dir: str, script: str, loud: bool) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script.clone()]
+    cmd.cwd = dir.clone()
+    cmd.stdout = if loud { .Inherit } else { .Null }
+    cmd.stderr = if loud { .Inherit } else { .Null }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code { code: 0 } { .None } else { .Some(exit_text(out.status)) }
+    } catch { e => .Some("$e") }
+}
+
+/// Lines on stderr, each marked with the hook they came from.
+priv struct Echo { prefix: str, held: std.bytes.Bytes, midline: bool = false }
+
+priv const MAX_HELD: u64 = 65536
+
+priv fn Echo.drain(mut e: Echo, done: bool) needs { std.sys.Stdio } {
+    let bytes = e.held.view_of()
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            if !e.midline { out.push_str(e.prefix) }
+            out.push_bytes(bytes[from..i + 1])
+            e.midline = false
+            from = i + 1
+        }
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(bytes[from..bytes.len()])
+    if rest.len() > 0 && (done || rest.len() > MAX_HELD) {
+        if !e.midline { out.push_str(e.prefix) }
+        out.push_bytes(rest.view_of())
+        if done { out.push_byte('\n') }
+        e.midline = !done
+        rest.clear()
+    }
+    e.held = rest
+    std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
+}
+
+/// Why a hook failed, and whether that should stop the command.
+pub struct Failure { pub msg: str, pub abort: bool }
+
+/// The configured hook, unless hooks are off.
+pub fn find(name: str) -> Option<gw.models.Hook> needs { std.sys.Fs, gw.User } {
+    if gw.User.hooks_off() { return .None }
+    let .Ok(.Some(cfg)) = try gw.config.load() else { return .None }
+    for h in cfg.hooks { if h.name == name && h.command.len() > 0 { return .Some(h.clone()) } }
+    .None
+}
+
+priv struct Ran { stdout: str, error: str }
+
+/// Runs `h`. With `value`, stdout is the hook's answer and only stderr is shown.
+priv fn run(h: gw.models.Hook, v: Vars, value: bool) -> Ran needs { std.sys.Process, std.sys.Stdio, gw.log.Log } {
+    let script = expand(h.command, v)
+    gw.log.info("hook ${h.name}: $script")
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", script]
+    let limit: u64 = 0
+    if h.timeout.len() > 0 {
+        match duration(h.timeout) {
+            .Some(ns) => limit = ns,
+            .None => gw.log.warn("hook ${h.name}: invalid timeout ${std.text.fmt_quoted(h.timeout)}, ignoring"),
+        }
+    }
+    std.sys.timeout(mut cmd, limit)
+    let shown = Echo { prefix: "[${h.name}] ", held: std.bytes.Bytes.new() }
+    let answer = std.bytes.Bytes.new()
+    // With a time limit the hook leads its own process group, so running out kills what it started.
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: if value { .Capture } else { .MergeStdout },
+        own_group: limit > 0, reset_sigpipe: true,
+    }
+    let started = try std.sys.spawn_io(cmd, opts)
+    let error: str = match move started {
+        .Err(e) => "$e",
+        .Ok(child) => {
+            let broke: Option<std.sys.IoError> = try {
+                loop {
+                    let n = if value { child.read_stderr_some(mut shown.held)? } else { child.read_stdout_some(mut shown.held)? }
+                    if n == 0 { break }
+                    if h.stream { shown.drain(false) }
+                }
+                if value { while child.read_stdout_some(mut answer)? > 0 {} }
+                .None
+            } catch { e => .Some(e) }
+            if broke is .Some(e) {
+                std.sys.IoChild.abort(move child)
+                if e.kind is .TimedOut { "timed out after ${h.timeout}" } else { "$e" }
+            } else {
+                match try std.sys.IoChild.close_exit(move child) {
+                    .Ok(.Code { code: 0 }) => "",
+                    .Ok(x) => exit_text(x),
+                    .Err(e) => if e.kind is .TimedOut { "timed out after ${h.timeout}" } else { "$e" },
+                }
+            }
+        },
+    }
+    let text = std.text.from_utf8_lossy(answer.view_of()).trim()
+    if value && error.len() == 0 {
+        if text.len() == 0 { error = "produced no output" }
+        if text.contains("\n") || text.contains("\r") { error = "produced more than one line: ${std.text.fmt_quoted(text)}" }
+    }
+    // A quiet hook shows its output only when it fails.
+    if (h.stream || error.len() > 0) && shown.held.len() > 0 { shown.drain(true) }
+    Ran { stdout: text, error }
+}
+
+/// Fires a hook if it is configured.
+pub fn fire(name: str, v: Vars) -> Option<Failure> needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, gw.User, gw.log.Log } {
+    let .Some(h) = find(name) else { return .None }
+    let r = run(h, v, false)
+    if r.error.len() == 0 { return .None }
+    .Some(Failure { msg: "$name hook failed: ${r.error}", abort: std.text.lower(h.on_failure) == "abort" })
+}
+
+/// Fires a hook, warning when it fails unless the hook asks to stop the command.
+pub fn fire_or_warn(name: str, v: Vars) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, gw.User, gw.log.Log } fails { gw.Error } {
+    if fire(name, v) is .Some(f) {
+        if f.abort { fail gw.Error { msg: f.msg.clone() } }
+        gw.console.warning(f.msg)
+    }
+}
+
+/// The one line a hook prints, or `.None` when it is not configured. Any failure stops the
+/// command: a wrong value is worse than no result.
+pub fn answer(name: str, v: Vars) -> Option<str> needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, gw.User, gw.log.Log } fails { gw.Error } {
+    let .Some(h) = find(name) else { return .None }
+    let r = run(h, v, true)
+    if r.error.len() > 0 { fail gw.Error { msg: "$name hook failed: ${r.error}" } }
+    .Some(r.stdout)
+}

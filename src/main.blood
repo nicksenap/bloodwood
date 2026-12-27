@@ -1,0 +1,404 @@
+/// `gw`: the command table and the commands themselves.
+namespace gw
+
+pub const VERSION: str = "1.1.22-blood"
+
+priv fn on(name: str, short: str, help: str) -> gw.cli.Flag { gw.cli.Flag { name: name.clone(), short: short.clone(), kind: .Bool, help: help.clone() } }
+priv fn text(name: str, short: str, help: str, default: str) -> gw.cli.Flag {
+    gw.cli.Flag { name: name.clone(), short: short.clone(), kind: .Text, help: help.clone(), default: default.clone() }
+}
+priv fn json_flag() -> gw.cli.Flag { on("json", "j", "Output as JSON (compatibility alias for --output json)") }
+priv fn output_flag() -> gw.cli.Flag { text("output", "o", "Output format: table, json, jsonl, tsv, name, path", "") }
+priv fn plain_json() -> gw.cli.Flag { on("json", "j", "Output as JSON") }
+priv fn list_flag(help: str) -> gw.cli.Flag { gw.cli.Flag { name: "repos", short: "r", kind: .List, help: help.clone() } }
+
+priv const FROM_CWD: str = "Auto-detects workspace from cwd if name omitted."
+
+/// Every command, with its help.
+pub fn commands() -> Vec<gw.cli.Command> {
+    let listing: Vec<gw.cli.Flag> = [json_flag(), output_flag(), on("status", "s", "Include git status")]
+    let deleting: Vec<gw.cli.Flag> = [on("stdin", "", "Read newline-delimited workspace names from stdin"), on("yes", "y", "Confirm deletion of workspace names read from stdin")]
+    [
+        gw.cli.Command { path: "init", operands: "[DIR...]", short: "Initialize Grove with repo directories" },
+        gw.cli.Command {
+            path: "create", operands: "[NAME]", short: "Create a new workspace", arity: .Max(1),
+            flags: [
+                text("branch", "b", "Branch name", ""),
+                list_flag("Repo names, comma-separated or repeated"),
+                text("preset", "p", "Use named preset", ""),
+                on("all", "", "Use all discovered repos"),
+                on("replace", "", "Delete the current workspace (detected from cwd) before creating the new one"),
+                on("force", "f", "Skip --replace confirmation prompt"),
+                on("track", "", "Check out an existing remote branch (e.g. a PR head) instead of creating a new one"),
+                text("source-url", "", "Record the source URL this workspace was seeded from", ""),
+                text("source-provider", "", "Source provider label (e.g. github, notion, slack)", ""),
+                text("source-ref", "", "Source ref (PR number, page id, message ts)", ""),
+                text("source-title", "", "Human-readable source title for display", ""),
+            ],
+        },
+        gw.cli.Command { path: "list", short: "List all workspaces (shortcut for gw ws list)", arity: .None, flags: listing.clone() },
+        gw.cli.Command { path: "ws", short: "Manage workspaces", runs: false },
+        gw.cli.Command { path: "ws list", short: "List all workspaces", arity: .None, flags: listing.clone() },
+        gw.cli.Command {
+            path: "ws show", operands: "[NAME]", arity: .Max(1), flags: [json_flag(), output_flag()],
+            short: "Show details for a workspace (default: the workspace containing the current directory)",
+        },
+        gw.cli.Command { path: "ws delete", operands: "[NAME...]", short: "Delete workspaces", flags: deleting.clone() },
+        gw.cli.Command { path: "delete", operands: "[NAME...]", short: "Delete workspaces (shortcut for gw ws delete)", flags: deleting.clone() },
+        gw.cli.Command {
+            path: "prune", short: "List or delete workspaces older than --min-age (e.g. 7d, 2w)", arity: .None,
+            long: "Checks workspaces whose created_at is at least --min-age old (default 7d; units: h, d, w), plus workspaces whose directory no longer exists on disk (stale state records, listed regardless of age). Pass --yes to delete them with the same two-phase cleanup as gw delete; every candidate is attempted and failures are reported per workspace with a non-zero exit.",
+            flags: [text("min-age", "", "Minimum age: h, d, or w suffix (e.g. 12h, 7d, 2w); bare number means days", "7d"), on("yes", "", "Delete matching workspaces"), plain_json()],
+        },
+        gw.cli.Command {
+            path: "prune branches", short: "List or delete stale local branches in your main clones", arity: .None,
+            long: "Inspects every discovered repo for local branches that no worktree uses and\nthat are merged into the repo's base branch (origin/<base_branch> from\n.grove.toml, else the default branch). Branches checked out anywhere, referenced\nby a Grove workspace, or equal to the base branch are never candidates.\n\n--gone also lists branches whose upstream no longer exists; those may hold\nunmerged commits and are force-deleted. Use --fetch to refresh remote refs first.\n\nLists by default; pass --yes to delete.",
+            flags: [
+                on("yes", "", "Delete matching branches"), plain_json(), on("fetch", "", "Run git fetch --prune on each repo first"),
+                on("gone", "", "Also include branches whose upstream was deleted; force-deleted. Accurate only with fresh remote refs (--fetch)"),
+            ],
+        },
+        gw.cli.Command {
+            path: "go", operands: "[NAME]", short: "Navigate to a workspace", arity: .Max(1),
+            long: "Prints workspace path to stdout. Auto-detects from cwd for --back.",
+            flags: [on("back", "b", "Go back to source repo"), on("delete", "d", "Delete workspace after navigating away"), on("close-tab", "c", "Fire on_close hook (e.g. close terminal pane)")],
+        },
+        gw.cli.Command {
+            path: "status", operands: "[NAME]", short: "Show git status across workspace repos", arity: .Max(1), long: FROM_CWD,
+            flags: [
+                gw.cli.Flag { name: "all", short: "a", kind: .Bool, help: "Show all workspaces (deprecated, use: gw list -s)", deprecated: "use 'gw list -s' instead" },
+                json_flag(), output_flag(), on("pr", "P", "Show PR/MR status (requires gh or glab)"), on("verbose", "V", "Show full git status"),
+            ],
+        },
+        gw.cli.Command { path: "add-repo", operands: "[NAME]", short: "Add repos to an existing workspace", long: FROM_CWD, arity: .Max(1), flags: [list_flag("Repo names or git URLs, comma-separated or repeated")] },
+        gw.cli.Command {
+            path: "remove-repo", operands: "[NAME]", short: "Remove repos from a workspace", long: FROM_CWD, arity: .Max(1),
+            flags: [list_flag("Repo names, comma-separated or repeated"), on("force", "f", "Skip worktree safety checks and confirmation")],
+        },
+        gw.cli.Command {
+            path: "repos", short: "List discovered repos with their remotes", arity: .None, flags: [json_flag(), output_flag()],
+            long: "Lists git repositories found in the configured repo directories, including each repo's origin remote and derived owner/repo name. Use --json for machine-readable output.",
+        },
+        gw.cli.Command { path: "rename", operands: "[NAME]", short: "Rename a workspace", arity: .Max(1), flags: [text("to", "", "New workspace name", "")] },
+        gw.cli.Command { path: "sync", operands: "[NAME]", short: "Sync workspace repos by rebasing onto base branches", long: FROM_CWD, arity: .Max(1) },
+        gw.cli.Command {
+            path: "reset", operands: "[NAME]", short: "Switch workspace repos back to their workspace branch, then sync", arity: .Max(1),
+            long: "$FROM_CWD Dirty repos on a different branch are skipped unless --discard is set.",
+            flags: [on("discard", "", "Discard tracked local changes so a dirty repo can switch")],
+        },
+        gw.cli.Command { path: "doctor", short: "Diagnose workspace health issues", flags: [on("fix", "", "Auto-fix issues"), plain_json()] },
+        gw.cli.Command { path: "stats", short: "Show workspace usage statistics" },
+        gw.cli.Command {
+            path: "shell-init", short: "Print shell function for gw navigation", flags: [text("shell", "", "Shell type (bash, nu)", "bash")],
+            long: "Print shell function for gw navigation.\n\nFor bash/zsh, add to your shell config:\n  eval \"$$(gw shell-init)\"\n\nFor nushell, save to a file and source it:\n  gw shell-init --shell nu | save -f ~/.config/nushell/grove.nu\n  # then add to config.nu: source grove.nu",
+        },
+        gw.cli.Command { path: "preset", short: "Manage workspace presets", runs: false },
+        gw.cli.Command { path: "preset add", operands: "[NAME]", short: "Create or update a preset", arity: .Max(1), flags: [text("repos", "r", "Comma-separated repo names", "")] },
+        gw.cli.Command { path: "preset list", short: "List all presets", flags: [plain_json()] },
+        gw.cli.Command { path: "preset show", operands: "NAME", short: "Show details for a preset", arity: .Exact(1), flags: [plain_json()] },
+        gw.cli.Command { path: "preset remove", operands: "[NAME]", short: "Remove a preset", arity: .Max(1) },
+        gw.cli.Command { path: "add-dir", operands: "<PATH>", short: "Add a repo source directory", arity: .Exact(1) },
+        gw.cli.Command { path: "remove-dir", operands: "[PATH]", short: "Remove a repo source directory", arity: .Max(1) },
+        gw.cli.Command {
+            path: "plugin", short: "Manage gw plugins",
+            long: "Install, list, and remove external plugins that extend gw with new commands.\n\nPlugins are executables named gw-<name>. Any unknown command \"gw foo\" will\nlook for a \"gw-foo\" plugin and run it.\n\nInstall methods:\n  gw plugin install <name>     Install a known plugin (see: gw plugin search)\n  gw plugin install <repo>     Download from a GitHub release\n  Manual: place gw-<name> in ~/.grove/plugins/\n  Manual: place gw-<name> anywhere on $$PATH",
+        },
+        gw.cli.Command {
+            path: "plugin install", operands: "<name|repo>", short: "Install a plugin from GitHub", arity: .Exact(1),
+            long: "Download and install a plugin from a GitHub repository's latest release.\nA bare name is resolved through the built-in registry (gw plugin search).\n\nExamples:\n  gw plugin install recipe\n  gw plugin install nicksenap/gw-recipe\n  gw plugin install github.com/nicksenap/gw-recipe",
+        },
+        gw.cli.Command {
+            path: "plugin search", operands: "[term]", short: "List known plugins from the built-in registry", arity: .Max(1), flags: [plain_json()],
+            long: "Show plugins from the registry shipped with this gw build, optionally\nfiltered by a case-insensitive term matched against name, repo, and description.\nInstall one with: gw plugin install <name>",
+        },
+        gw.cli.Command { path: "plugin list", short: "List installed plugins", aliases: ["ls"], flags: [plain_json()] },
+        gw.cli.Command { path: "plugin remove", operands: "<name>", short: "Remove an installed plugin", aliases: ["rm", "uninstall"], arity: .Exact(1) },
+        gw.cli.Command {
+            path: "plugin upgrade", operands: "[name]", short: "Upgrade installed plugin(s) to the latest release", arity: .Max(1),
+            long: "Re-fetch the latest release for a plugin. Without arguments, upgrades all\nplugins that were installed via \"gw plugin install\".",
+        },
+        gw.cli.Command {
+            path: "bug-report", short: "Open a pre-filled GitHub issue with diagnostics", flags: [on("print", "", "Print report to stdout instead of opening browser")],
+            long: "Collects system info, workspace state, doctor output, and recent logs,\nthen opens a pre-filled GitHub issue in your browser for review before submitting.\n\nUse --print to output the report to stdout instead of opening a browser.",
+        },
+        gw.cli.Command { path: "unlink-trash", operands: "PATH", short: "Remove a quarantined workspace directory", arity: .Exact(1), hidden: true },
+        gw.cli.Command { path: "help", operands: "[command]", short: "Help about any command" },
+        gw.cli.Command { path: "completion", short: "Generate the autocompletion script for the specified shell", runs: false },
+        gw.cli.Command { path: "completion bash", short: "Generate the autocompletion script for bash", arity: .None },
+        gw.cli.Command { path: "completion zsh", short: "Generate the autocompletion script for zsh", arity: .None },
+        gw.cli.Command { path: "completion fish", short: "Generate the autocompletion script for fish", arity: .None },
+    ]
+}
+
+/// Columns of the terminal on stdout, or zero when it is not one.
+priv fn stdout_width() -> u64 needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move fd) }
+    match try std.sys.Tty.winsize(fd) { .Ok(size) => size.cols.to_u64(), .Err(_) => 0 }
+}
+
+priv fn names_of(all: Vec<gw.models.Workspace>, format: gw.output.Format) -> str {
+    let out: str = ""
+    for w in all { out.push(if format is .Name { "${w.name}\n" } else { "${w.path}\n" }) }
+    out
+}
+
+pub fn render_list(all: Vec<gw.models.Workspace>, format: gw.output.Format, width: u64) -> str {
+    match format {
+        .Json => gw.output.json(all),
+        .Lines => { let out: str = ""; for w in all { out.push(gw.output.line(w)) }; out },
+        .Name | .Path => names_of(all, format),
+        .Tsv => {
+            let rows: Vec<Vec<str>> = [["NAME", "BRANCH", "REPOS", "CREATED"]]
+            for w in all { rows.push([w.name.clone(), w.branch.clone(), "${w.repos.len()}", w.created_at.clone()]) }
+            gw.output.tsv(rows)
+        },
+        .Table => {
+            let rows: Vec<Vec<str>> = []
+            for w in all { rows.push([w.name.clone(), w.branch.clone(), "${w.repos.len()}", clipped(w.created_at, 10)]) }
+            gw.output.table(["Name", "Branch", "Repos", "Created"], rows, width)
+        },
+    }
+}
+
+priv fn clipped(s: str, n: u64) -> str { if s.len() > n { s[0..s.floor_char_boundary(n)].clone() } else { s.clone() } }
+
+priv fn run_list(p: gw.cli.Parsed) -> str needs { App, std.sys.Tty } fails { Error } {
+    let format = gw.output.resolve(p.text("output"), p.on("json"))?
+    let all = gw.state.load(gw.config.dirs()?.state)?
+    if all.len() == 0 && format is .Table {
+        gw.console.info(if p.on("status") { "No workspaces." } else { "No workspaces. Create one with: gw create <name> -r repo1,repo2 -b branch" })
+        return ""
+    }
+    if !p.on("status") { return render_list(all, format, stdout_width()) }
+    if format is .Name | .Path { return names_of(all, format) }
+    let sums = gw.workspace.summaries(all)
+    match format {
+        .Json => gw.output.json(sums),
+        .Lines => { let out: str = ""; for s in sums { out.push(gw.output.line(s)) }; out },
+        _ => {
+            let tsv = format is .Tsv
+            let rows: Vec<Vec<str>> = []
+            if tsv { rows.push(["NAME", "BRANCH", "REPOS", "STATUS", "PATH"]) }
+            for s in sums { rows.push([s.name.clone(), s.branch.clone(), "${s.repos}", s.status.clone(), if tsv { s.path.clone() } else { abbreviate(s.path) }]) }
+            if tsv { gw.output.tsv(rows) } else { gw.output.table(["Name", "Branch", "Repos", "Status", "Path"], rows, stdout_width()) }
+        },
+    }
+}
+
+priv fn run_show(p: gw.cli.Parsed) -> str needs { std.sys.Fs, std.sys.Tty, User } fails { Error } {
+    let format = gw.output.resolve(p.text("output"), p.on("json"))?
+    let all = gw.state.load(gw.config.dirs()?.state)?
+    let name = p.arg(0)
+    let found = if name.len() > 0 { gw.state.find(all, name) } else { gw.state.containing(all, gw.workspace.cwd()?) }
+    let .Some(w) = found else {
+        fail Error { msg: if name.len() > 0 { "Workspace not found: $name" } else { "Not inside a workspace. Pass a workspace name: gw ws show NAME" } }
+    }
+    match format {
+        .Json => gw.output.json(w),
+        .Lines => gw.output.line(w),
+        .Name | .Path => names_of([w.clone()], format),
+        .Tsv => gw.output.tsv([["NAME", "PATH", "BRANCH", "CREATED", "REPOS"], [w.name.clone(), w.path.clone(), w.branch.clone(), w.created_at.clone(), "${w.repos.len()}"]]),
+        .Table => {
+            let rows: Vec<Vec<str>> = []
+            for r in w.repos {
+                let tree = match try std.text.strip_prefix(r.worktree_path, "${w.path}/") { .Ok(t) => t.clone(), .Err(_) => abbreviate(r.worktree_path) }
+                rows.push([r.repo_name.clone(), r.branch.clone(), tree, abbreviate(r.source_repo)])
+            }
+            let head = "Name:      ${w.name}\nBranch:    ${w.branch}\nPath:      ${abbreviate(w.path)}\nCreated:   ${clipped(w.created_at, 19)}\nRepos:     ${w.repos.len()}\n\n"
+            "$head${gw.output.table(["Repo", "Branch", "Worktree", "Source"], rows, stdout_width())}"
+        },
+    }
+}
+
+pub fn pr_label(pr: Option<gw.git.PullRequest>) -> str {
+    let .Some(p) = pr else { return "-" }
+    let word = match p.state {
+        "MERGED" => "merged",
+        "CLOSED" => "closed",
+        "OPEN" => match p.review { "APPROVED" => "✓", "CHANGES_REQUESTED" => "✗", _ => "open" },
+        _ => p.state.clone(),
+    }
+    "#${p.number} $word"
+}
+
+pub fn source_line(s: gw.models.Source) -> str {
+    let out: str = if s.provider.len() > 0 { "Source: ${s.provider}" } else { "Source: source" }
+    if s.r#ref.len() > 0 { out.push(" ${s.r#ref}") }
+    if s.title.len() > 0 { out.push(" — ${s.title}") }
+    if s.url.len() > 0 { out.push("  (${s.url})") }
+    out
+}
+
+@derive(std.Json)
+priv struct StatusDoc {
+    workspace: str
+    path: str
+    @std.Json(omit_empty: true)
+    source: Option<gw.models.Source>
+    repos: Vec<gw.workspace.RepoStatus>
+}
+
+@derive(std.Json)
+priv struct StatusLine {
+    workspace: str
+    repo: str
+    path: str
+    branch: str
+    status: str
+    changed: u64
+    ahead: str
+    behind: str
+    @std.Json(omit_empty: true)
+    pr: Option<gw.git.PullRequest>
+}
+
+priv fn short(r: gw.workspace.RepoStatus) -> str { if r.changed > 0 { "${r.changed} changed" } else { r.status.clone() } }
+
+priv fn run_status(p: gw.cli.Parsed) -> str needs { App, std.sys.Tty } fails { Error } {
+    if p.on("all") { gw.console.warning("--all is deprecated. Use: gw list -s") }
+    let format = gw.output.resolve(p.text("output"), p.on("json"))?
+    let w = gw.workspace.select(p.arg(0))?
+    let results = gw.workspace.status(w, p.on("pr"))
+    let out: str = ""
+    match format {
+        .Json => out = gw.output.json(StatusDoc { workspace: w.name.clone(), path: w.path.clone(), source: w.source.clone(), repos: results.clone() }),
+        .Lines => for i in 0..results.len() {
+            let r = results[i].clone()
+            out.push(gw.output.line(StatusLine {
+                workspace: w.name.clone(), repo: r.repo, path: w.repos[i].worktree_path.clone(), branch: r.branch,
+                status: r.status, changed: r.changed, ahead: r.ahead, behind: r.behind, pr: r.pr,
+            }))
+        },
+        .Name => for r in results { out.push("${r.repo}\n") },
+        .Path => for r in w.repos { out.push("${r.worktree_path}\n") },
+        .Tsv => {
+            let rows: Vec<Vec<str>> = [["WORKSPACE", "REPO", "PATH", "BRANCH", "AHEAD", "BEHIND", "CHANGED", "STATUS"]]
+            if p.on("pr") { rows[0].push("PR") }
+            for i in 0..results.len() {
+                let r = results[i].clone()
+                let row: Vec<str> = [w.name.clone(), r.repo.clone(), w.repos[i].worktree_path.clone(), r.branch.clone(), r.ahead.clone(), r.behind.clone(), "${r.changed}", short(r)]
+                if p.on("pr") { row.push(pr_label(r.pr)) }
+                rows.push(row)
+            }
+            out = gw.output.tsv(rows)
+        },
+        .Table => {
+            out.push("Workspace: ${w.name}  (${w.path})\n")
+            if w.source is .Some(s) { out.push("${source_line(s)}\n") }
+            out.push("\n")
+            let rows: Vec<Vec<str>> = []
+            for r in results {
+                let row: Vec<str> = [r.repo.clone(), r.branch.clone(), if r.ahead == "-" { "-" } else { "${r.ahead}↑ ${r.behind}↓" }]
+                if p.on("pr") { row.push(pr_label(r.pr)) }
+                row.push(short(r))
+                rows.push(row)
+            }
+            let heads: Vec<str> = if p.on("pr") { ["Repo", "Branch", "↑↓", "PR", "Status"] } else { ["Repo", "Branch", "↑↓", "Status"] }
+            out.push(gw.output.table(heads, rows, stdout_width()))
+        },
+    }
+    if p.on("verbose") {
+        std.sys.Stdio.write_out(out) ?? ()
+        for r in results { if r.changed > 0 { std.sys.Stdio.eprintln("\n${r.repo}:\n${r.status}") } }
+        return ""
+    }
+    out
+}
+
+priv fn run_doctor(p: gw.cli.Parsed) -> str needs { App, std.sys.Tty } fails { Error } {
+    let dirs = gw.config.dirs()?
+    let fixed: u64 = 0
+    let issues: Vec<gw.models.DoctorIssue> = []
+    if p.on("fix") {
+        let r = gw.ops.repair()?
+        fixed = r.fixed
+        issues = r.issues.clone()
+    } else { issues = gw.workspace.diagnose(gw.state.load(dirs.state)?, dirs) }
+    if p.on("json") { return if issues.len() == 0 { "null\n" } else { gw.output.json(issues) } }
+    if issues.len() == 0 {
+        gw.console.success("All workspaces healthy")
+        return ""
+    }
+    let rows: Vec<Vec<str>> = []
+    for i in issues { rows.push([i.workspace.clone(), i.repo.clone() ?? "—", i.issue.clone(), i.suggested_action.clone()]) }
+    let out = gw.output.table(["Workspace", "Repo", "Issue", "Action"], rows, stdout_width())
+    if !p.on("fix") { return out }
+    std.sys.Stdio.write_out(out) ?? ()
+    gw.console.success("Fixed $fixed issue(s)")
+    ""
+}
+
+/// Runs one parsed command and returns its stdout.
+priv fn dispatch(p: gw.cli.Parsed) -> str needs { App, std.sys.Tty } fails { Error } {
+    match p.path {
+        "list" | "ws list" => run_list(p)?,
+        "ws show" => run_show(p)?,
+        "status" => run_status(p)?,
+        "doctor" => run_doctor(p)?,
+        _ => gw.commands.run(p, stdout_width())?,
+    }
+}
+
+/// The environment for git: this one's, never prompting for credentials.
+priv fn git_env(vars: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let ssh = false
+    for v in vars {
+        if v.starts_with("GIT_SSH_COMMAND=") { ssh = true }
+        if !v.starts_with("GIT_TERMINAL_PROMPT=") { out.push(v.clone()) }
+    }
+    out.push("GIT_TERMINAL_PROMPT=0")
+    if !ssh { out.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes") }
+    out
+}
+
+/// The words after `name`, for the plugin of that name.
+priv fn after(argv: Vec<str>, name: str) -> Vec<str> {
+    for i in 0..argv.len() { if argv[i] == name { return argv.slice(i + 1, argv.len()) } }
+    []
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let vars: Vec<str> = []
+        for e in std.sys.Env.vars_bytes() { vars.push("${std.text.from_utf8_lossy(e.key.view_of())}=${std.text.from_utf8_lossy(e.value.view_of())}") }
+        let argv = std.os.args()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let completing = argv.len() > 0 && argv[0] == "__complete"
+        let parsed: Result<gw.cli.Outcome, gw.cli.Usage> = if completing { .Ok(.Help("")) } else { try gw.cli.parse(commands(), argv) }
+        let hooks_off = if parsed is .Ok(.Run(p)) { p.on("no-hooks") } else { false }
+        let verbose = if parsed is .Ok(.Run(p)) { p.on("verbose") && p.path != "status" } else { false }
+        provide { User.Of(home, vars.clone(), hooks_off), gw.log.Log.File(std.path.join(std.path.join(home, ".grove"), "grove.log"), verbose), gw.git.Git.Live(git_env(vars)) } {
+            try {
+                if completing {
+                    std.sys.Stdio.write_out(gw.commands.complete(commands(), argv.slice(1, argv.len())))?
+                    return 0
+                }
+                match parsed {
+                    .Ok(.Help(page)) => std.sys.Stdio.write_out(page)?,
+                    .Ok(.Version) => std.sys.Stdio.write_out("gw $VERSION\n")?,
+                    .Ok(.Run(p)) => {
+                        for n in p.notices { std.sys.Stdio.eprintln(n) }
+                        std.sys.Fs.make_dir_all(grove_dir()) ?? ()
+                        if p.path != "unlink-trash" && p.path != "plugin search" { gw.log.info("gw ${p.path}") }
+                        std.sys.Stdio.write_out(dispatch(p)?)?
+                    },
+                    .Err(u) => {
+                        if u.unknown.len() > 0 && gw.plugin.find(u.unknown) is .Some(program) {
+                            let words: Vec<str> = [program.clone()]
+                            for w in after(argv, u.unknown) { words.push(w.clone()) }
+                            let code = provide { std.sys.ProcSys } { match try std.sys.ProcSys.execve(program, words, gw.plugin.environment()) { .Ok(_) => "", .Err(e) => std.text.lower(e.message()) } }
+                            fail Error { msg: "plugin ${u.unknown}: $code" }
+                        }
+                        fail Error { msg: u.msg.clone() }
+                    },
+                }
+                0
+            } catch {
+                Error { msg } => { if msg.len() > 0 { gw.console.error(msg); 1 } else { 0 } },
+                std.sys.IoError { .. } => 1,
+            }
+        }
+    }
+}

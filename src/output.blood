@@ -1,0 +1,141 @@
+/// The stdout formats commands share.
+namespace gw.output
+
+@derive(Copy, Eq)
+pub enum Format { Table, Json, Lines, Tsv, Name, Path }
+
+/// Reads `--output` and the older `--json`.
+pub fn resolve(value: str, json: bool) -> Format fails { gw.Error } {
+    let low = std.text.lower(value)
+    if json {
+        if value.len() > 0 && low != "json" { fail gw.Error { msg: "--json cannot be combined with --output $value" } }
+        return .Json
+    }
+    match low {
+        "" | "table" => .Table,
+        "json" => .Json,
+        "jsonl" => .Lines,
+        "tsv" => .Tsv,
+        "name" => .Name,
+        "path" => .Path,
+        _ => fail gw.Error { msg: "unsupported output format ${std.text.fmt_quoted(low)} (choose from: table, json, jsonl, tsv, name, path)" },
+    }
+}
+
+/// `value` as indented JSON, laid out as Go lays it out.
+pub fn json<T: std.Json>(value: T) -> str {
+    let text = std.json.encode(value)
+    "${gw.state.go_escaped(std.json.format_pretty(text) ?? text).trim_end()}\n"
+}
+
+pub fn line<T: std.Json>(value: T) -> str { "${gw.state.go_escaped(std.json.encode(value))}\n" }
+
+/// Tab-separated rows, quoting a cell only when it needs it.
+pub fn tsv(rows: Vec<Vec<str>>) -> str {
+    let out: str = ""
+    for row in rows {
+        for i in 0..row.len() {
+            if i > 0 { out.push("\t") }
+            let c = row[i].clone()
+            let quote = c == "\\." || c.contains("\t") || c.contains("\"") || c.contains("\n") || c.contains("\r") || c.starts_with(" ")
+            if quote { out.push("\"${c.replace("\"", "\"\"")}\"") } else { out.push(c) }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The visible width of `s`, without ANSI escapes.
+pub fn cells(s: str) -> u64 {
+    let n: u64 = 0
+    let escape = false
+    for c in s.chars() {
+        if c == 27 { escape = true } else if escape { escape = !is_letter(c) } else { n += 1 }
+    }
+    n
+}
+
+priv fn is_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+pub fn truncate(s: str, width: u64) -> str {
+    if cells(s) <= width { return s.clone() }
+    if width <= 1 { return "…" }
+    let out: str = ""
+    let seen: u64 = 0
+    let escape = false
+    for c in s.chars() {
+        if c == 27 { escape = true } else if escape { escape = !is_letter(c) } else {
+            if seen >= width - 1 { break }
+            seen += 1
+        }
+        std.text.push_scalar(mut out, c)
+    }
+    out.push("…")
+    out
+}
+
+priv fn pad(mut out: str, s: str, width: u64) {
+    out.push(s)
+    let n = cells(s)
+    if n < width { out.push(" ".repeat(width - n)) }
+}
+
+/// A table fitted to `width` columns, or at its natural width when `width` is zero.
+pub fn table(headers: Vec<str>, rows: Vec<Vec<str>>, width: u64) -> str {
+    let all: Vec<Vec<str>> = [[std.text.upper(h) for h in headers]]
+    for r in rows { all.push(r.clone()) }
+    let natural: Vec<u64> = [0 for _ in headers]
+    for r in all { for i in 0..r.len() { natural[i] = std.num.max(natural[i], cells(r[i])) } }
+    let total: u64 = (headers.len() - 1) * 2
+    for w in natural { total += w }
+    let out: str = ""
+    if width == 0 || total <= width {
+        for r in all {
+            for i in 0..r.len() {
+                // The last column is not padded; the others are at least three wide plus a gap of three.
+                if i + 1 == r.len() { out.push(r[i]) } else { pad(mut out, r[i], std.num.max(natural[i] + 3, 6)) }
+            }
+            out.push("\n")
+        }
+        return out
+    }
+    let widths = fit(natural, width)
+    for r in all {
+        let line: str = ""
+        for i in 0..r.len() {
+            if i > 0 { line.push("  ") }
+            pad(mut line, if widths[i] > 1 { truncate(r[i], widths[i]) } else { r[i].clone() }, widths[i])
+        }
+        out.push("${line[0..std.text.rskip_bytes(line, line.len(), { c => c == ' ' })]}\n")
+    }
+    out
+}
+
+/// Shares `total` columns out in proportion to what each column wants.
+pub fn fit(natural: Vec<u64>, total: u64) -> Vec<u64> {
+    let n = natural.len()
+    let gaps = (n - 1) * 2
+    let room = std.num.max(if total > gaps { total - gaps } else { 0 }, n)
+    let widths: Vec<u64> = [std.num.min(4, w) for w in natural]
+    let used: u64 = 0
+    for w in widths { used += w }
+    if used > room {
+        return [room / n + (if i < room % n { 1 } else { 0 }) for i in 0..n]
+    }
+    let spare = room - used
+    let wanted: u64 = 0
+    for i in 0..n { wanted += natural[i] - widths[i] }
+    if wanted == 0 { return widths }
+    let left = spare
+    for i in 0..n {
+        let share = spare * (natural[i] - widths[i]) / wanted
+        widths[i] += share
+        left -= share
+    }
+    for i in 0..n {
+        let give = std.num.min(left, if natural[i] > widths[i] { natural[i] - widths[i] } else { 0 })
+        widths[i] += give
+        left -= give
+    }
+    widths
+}

@@ -1,0 +1,99 @@
+namespace gw.ops
+
+test "hook placeholders are quoted, and values are never expanded again" {
+    let v = gw.hooks.Vars { name: "it's", path: "/a b", branch: "{name}" }
+    assert gw.hooks.expand("run {name} {path} {branch} {source_url} {other}", v) == "run 'it'\\''s' '/a b' '{name}'  {other}"
+}
+
+test "Go durations" {
+    assert gw.hooks.duration("1h30m") == Option<u64>.Some(5_400_000_000_000)
+    assert gw.hooks.duration("1.5s") == Option<u64>.Some(1_500_000_000)
+    assert gw.hooks.duration("300ms") == Option<u64>.Some(300_000_000)
+    for bad in ["", "5", "soon", "5 m", "-1s"] { assert gw.hooks.duration(bad) is .None }
+}
+
+test "ages, and absurd ages refused instead of matching every workspace" {
+    assert gw.commands.min_age("12h")? == 43200
+    assert gw.commands.min_age(" 2w ")? == 1_209_600
+    assert gw.commands.min_age("3")? == 259_200
+    assert gw.commands.min_age("200000d")? == 17_280_000_000
+    for bad in ["", "x", "5y", "-1d", "99999999999999d", "é"] { assert (try gw.commands.min_age(bad)) is .Err(_) }
+}
+
+test "only trash can be unlinked" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for d in ["/w/.trash/a-1", "/w/keep", "/.trash"] { std.sys.Fs.make_dir_all(d)? }
+        for bad in ["/w/keep", "/w/.trash", "/w/.trash/..", "/w/.trash/../keep", "/", ""] { assert (try unlink(bad)) is .Err(_) }
+        assert std.sys.Fs.exists("/w/keep")?
+        unlink("/w/.trash/a-1")?
+        assert !std.sys.Fs.exists("/w/.trash/a-1")?
+    }
+}
+
+/// Every branch name exists; `origin` calls `main` its default. Records deletions as failures.
+priv layer Branches: gw.git.Git {
+    fn run(_dir: str, args: Vec<str>) -> str fails { gw.git.Failed } {
+        match args[0] {
+            "symbolic-ref" => "origin/main",
+            "branch" => fail gw.git.Failed { cmd: std.text.join(args, " "), output: "reached git" },
+            "for-each-ref" => "a\t[gone]\t \t.\nmain\t\t*\t.\nz\t\t \t.",
+            _ => "",
+        }
+    }
+    fn tool(_program: str, _dir: str, _args: Vec<str>) -> Option<str> { .None }
+}
+
+test "a base branch is never deleted, even by force" {
+    provide { std.sys.MemFs, Branches } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.write_text("/r/.grove.toml", "base_branch = \"stage\"\n")?
+        assert gw.git.delete_branch("/r", "main", true) is .Kept(_)
+        assert gw.git.delete_branch("/r", "stage", true) is .Kept(_)
+        assert gw.git.delete_branch("/r", "other", true) is .Failed(_)
+        // An unreadable config leaves the base unknown, so nothing may go.
+        std.sys.write_text("/r/.grove.toml", "base_branch = ")?
+        assert gw.git.delete_branch("/r", "other", true) is .Kept(_)
+    }
+}
+
+test "the last branch git lists is not lost" {
+    provide { Branches } {
+        let all = gw.git.local_branches("/r")?
+        assert [b.name.clone() for b in all] == ["a", "main", "z"]
+        assert all[0].gone && all[1].head && !all[2].gone
+    }
+}
+
+test "remote URLs" {
+    assert gw.git.remote_name("git@github.com:o/r.git") == "o/r"
+    assert gw.git.remote_name("https://github.com/o/r.git") == "o/r"
+    assert gw.git.url_name("git@host:r.git") == "r"
+    assert gw.git.url_name("https://h/o/r/") == "r"
+    provide { std.sys.MemFs } {
+        assert gw.git.identity("git@GitHub.com:o/r.git") == gw.git.identity("https://u:p@github.com/o/r")
+        assert gw.git.identity("https://a.com/o/r") != gw.git.identity("https://b.com/o/r")
+    }
+}
+
+test "plugin repos and release files" {
+    assert gw.plugin.parse_repo("https://github.com/o/gw-x/")? == ("o", "gw-x")
+    assert gw.plugin.parse_repo("dispatch")? == ("nicksenap", "gw-dispatch")
+    for bad in ["nope", "a/", "a/b/c", "a/b?x", "../.."] { assert (try gw.plugin.parse_repo(bad)) is .Err(_) }
+    assert gw.plugin.pick_asset(["x_1_linux_amd64.tar.gz", "x_1_darwin_arm64.tar.gz"], "darwin", "arm64") == Option<u64>.Some(1)
+    let sum = "a".repeat(64)
+    assert gw.plugin.expected_sum("$sum  f.tar.gz\n", "f.tar.gz") == Option<str>.Some(sum)
+    assert (try gw.plugin.extract([1, 2, 3], "gw-x")) is .Err(_)
+}
+
+priv fn made(at: str, name: str) -> gw.stats.Event {
+    gw.stats.Event { event: "workspace_created", timestamp: at.clone(), workspace_name: name.clone(), repo_names: .Some(["api"]) }
+}
+
+test "history counts, lifetimes and the calendar" {
+    let gone = gw.stats.Event { event: "workspace_deleted", timestamp: "2026-03-30T12:00:00", workspace_name: "a" }
+    let all: Vec<gw.stats.Event> = [made("2026-03-29T10:00:00.000000", "a"), gone, made("2026-01-05T10:00:00", "b")]
+    let Some(now) = gw.stats.seconds("2026-03-31T12:00:00") else { assert false; return }
+    let text = gw.stats.report(all, now, 0, false)
+    assert text.contains("2 created  ·  1 active  ·  1 this week  ·  1 this month  ·  avg lifetime 1d 2h")
+    assert std.text.count(text, "█") == 2 + 4
+}

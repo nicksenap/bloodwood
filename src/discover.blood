@@ -1,0 +1,99 @@
+/// Finds git repos under the configured directories.
+namespace gw.discover
+
+@derive(std.Json, Eq)
+pub struct Repo {
+    pub name: str
+    pub path: str
+    pub remote: str
+    /// `owner/repo` from the remote, or the folder name.
+    pub display_name: str
+}
+
+@derive(std.Json)
+priv struct Cached { url: str = "", mtime: f64 = 0.0, ts: f64 = 0.0 }
+
+priv const MAX_DEPTH: u64 = 3
+priv const CACHE_SECONDS: f64 = 86400.0
+
+priv struct Found { path: str, root: str }
+
+priv fn walk(root: str, dir: str, depth: u64, mut seen: Set<str>, mut out: Vec<Found>) needs { std.sys.Fs } {
+    if depth > MAX_DEPTH || !seen.insert(gw.state.resolved(dir)) { return }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .Dir { names.push(e.name.clone()) } }
+    names.sort()
+    for n in names {
+        if n.starts_with(".") || n == "node_modules" || n == "__pycache__" { continue }
+        let path = std.path.join(dir, n)
+        if is_dir(std.path.join(path, ".git")) {
+            out.push(Found { path, root: root.clone() })
+        } else {
+            walk(root, path, depth + 1, mut seen, mut out)
+        }
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => s.kind is .Dir, .Err(_) => false }
+}
+
+priv fn config_mtime(repo: str) -> f64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(std.path.join(repo, ".git/config")) { .Ok(s) => (s.modified.ns / 1_000_000_000).to_f64(), .Err(_) => 0.0 }
+}
+
+/// Every repo under `dirs`, one per remote, sorted by display name. Remote URLs are cached for a
+/// day, or until the repo's git config changes.
+pub fn repos(dirs: Vec<str>) -> Vec<Repo> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, gw.User, gw.git.Git } {
+    let found: Vec<Found> = []
+    let seen: Set<str> = Set.new()
+    for d in dirs { walk(d, d, 0, mut seen, mut found) }
+    let cache_path = std.path.join(gw.grove_dir(), "cache/remotes.json")
+    let cache: Map<str, Cached> = Map.new()
+    if (try std.sys.Fs.read(cache_path)) is .Ok(bytes) {
+        if (try std.json.decode<Map<str, Cached>>(std.text.from_utf8_lossy(bytes.view_of()))) is .Ok(c) { cache = c.clone() }
+    }
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_f64()
+    let stale: Vec<str> = []
+    for f in found {
+        let fresh = if cache.get_view(f.path) is .Some(c) { c.mtime == config_mtime(f.path) && now - c.ts <= CACHE_SECONDS } else { false }
+        if !fresh { stale.push(f.path.clone()) }
+    }
+    if stale.len() > 0 {
+        let urls = std.tasks.par_map(stale.view_of(), { p => gw.git.remote_url(p) })
+        for i in 0..stale.len() { cache.insert(stale[i].clone(), Cached { url: urls[i].clone(), mtime: config_mtime(stale[i]), ts: now }) }
+        // The cache only saves time, so failing to write it is not worth a message.
+        std.sys.Fs.make_dir_all(std.path.join(gw.grove_dir(), "cache")) ?? ()
+        std.sys.Fs.write_atomic(cache_path, std.json.encode(cache)) ?? ()
+    }
+    let kept: Map<str, u64> = Map.new()
+    let out: Vec<Repo> = []
+    let nested: Vec<bool> = []
+    for f in found {
+        let url: str = if cache.get_view(f.path) is .Some(c) { c.url.clone() } else { "" }
+        let name = gw.workspace.base(f.path)
+        let from_url = gw.git.remote_name(url)
+        let repo = Repo { name: name.clone(), path: f.path.clone(), remote: url.clone(), display_name: if from_url.len() > 0 { from_url } else { name } }
+        let deep = gw.workspace.parent(f.path) != f.root
+        let key = if url.len() > 0 { url } else { gw.state.resolved(f.path) }
+        if kept.lookup(key) is .Some(i) {
+            // A direct child of a configured directory wins over a nested clone of the same remote.
+            if nested[i] && !deep && repo.remote.len() > 0 { out[i] = repo; nested[i] = false }
+        } else {
+            kept.insert(key, out.len())
+            out.push(repo)
+            nested.push(deep)
+        }
+    }
+    out.sort_by({ a, b => if a.display_name == b.display_name { std.text.cmp(a.path, b.path) } else { std.text.cmp(a.display_name, b.display_name) } })
+    out
+}
+
+/// The first repo of each folder name.
+pub fn unique(all: Vec<Repo>) -> Vec<Repo> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<Repo> = []
+    for r in all { if seen.insert(r.name.clone()) { out.push(r.clone()) } }
+    out
+}

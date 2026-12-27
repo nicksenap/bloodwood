@@ -1,0 +1,96 @@
+/// Feasibility probes for the pieces of Grove most likely to block a port.
+namespace gw.spike
+
+/// Streams a shell hook's merged output line by line with a prefix, killing its group on timeout.
+pub fn hook(script: str, timeout_ms: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+    let pending = std.bytes.Bytes.new()
+    let failed: Option<std.sys.IoError> = try {
+        while child.read_stdout_some(mut pending)? > 0 {
+            flush_lines(mut pending)?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if failed is .Some(e) {
+        std.sys.IoChild.abort(move child)
+        std.sys.Stdio.eprintln("hook failed: $e")
+        return 1
+    }
+    let exit = std.sys.IoChild.close_exit(move child)?
+    std.sys.Stdio.eprintln("hook exit: $exit")
+    0
+}
+
+priv fn flush_lines(mut pending: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.text.from_utf8_lossy(pending.view_of())
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            std.sys.Stdio.write_err_bytes("[hook] ${text[start..i]}\n")?
+            start = i + 1
+        }
+    }
+    let rest = text[start..text.len()].clone()
+    pending.clear()
+    pending.push_str(rest)
+}
+
+/// Increments a counter file under an exclusive lock with an atomic replace.
+pub fn bump(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let path = std.path.join(dir, "count")
+    std.sys.Fs.with_lock(std.path.join(dir, "state.lock"), .Exclusive, {
+        => {
+            let n: u64 = if std.sys.Fs.exists(path)? { std.num.parse_u64(std.sys.Fs.read_text(path)?)? } else { 0 }
+            std.sys.Fs.write_atomic(path, "${n + 1}")?
+        }
+    })?
+}
+
+/// Reads keys from the terminal in raw mode until q, enter or ctrl-c.
+pub fn pick() needs { std.sys.Fs, std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Tty.winsize(fd)?
+    let mode = std.sys.Tty.raw_mode(fd)?
+    defer { let _ = try std.sys.Tty.restore(fd, mode) }
+    std.sys.Fs.write_all(fd, "size ${size.cols}x${size.rows}\r\n")?
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf)?
+        if n == 0 { break }
+        let k = buf.view_of()
+        if k[0] == 'q' || k[0] == '\r' || k[0] == 3 { break }
+        std.sys.Fs.write_all(fd, "key[$n]=${k[k.len() - 1]}\r\n")?
+    }
+    std.sys.Fs.write_all(fd, "done\r\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow, std.os.Errno } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() == 0 { return 2 }
+        if a[0] == "hook" { return hook(a[1], std.num.parse_u64(a[2])?)? }
+        if a[0] == "bump" { bump(a[1])? }
+        if a[0] == "pick" { pick()? }
+        if a[0] == "exec" {
+            provide { std.sys.ProcSys } {
+                let env = std.sys.EnvMap.from([("GROVE_DIR", "/x y"), ("PATH", "/bin:/usr/bin")])?
+                std.sys.exec_replace(a[1], a.slice(1, a.len()), env)?
+            }
+        }
+        0
+    }
+}

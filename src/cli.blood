@@ -1,0 +1,433 @@
+/// A small command-line parser that follows Cobra's rules, messages and help layout, so scripts and
+/// people moving from the Go `gw` see the same text.
+namespace gw.cli
+
+@derive(Copy)
+pub enum Kind { Bool, Text, List, Int }
+
+/// One flag of a command.
+pub struct Flag {
+    pub name: str
+    pub short: str = ""
+    pub kind: Kind
+    pub help: str
+    pub default: str = ""
+    /// Shown when the flag is used; the flag is then left out of help.
+    pub deprecated: str = ""
+}
+
+@derive(Copy)
+pub enum Arity { Any, None, Max(u64), Exact(u64), Min(u64) }
+
+/// One command. `path` is its words after `gw`, such as `ws list`.
+pub struct Command {
+    pub path: str
+    /// Placeholder text after the command's name, such as `[NAME]`.
+    pub operands: str = ""
+    pub short: str
+    pub long: str = ""
+    pub arity: Arity = .Any
+    pub flags: Vec<Flag> = []
+    pub hidden: bool = false
+    pub aliases: Vec<str> = []
+    /// False for a group that only prints help.
+    pub runs: bool = true
+}
+
+pub struct Given { pub name: str, pub value: str }
+
+/// A parsed command line.
+pub struct Parsed {
+    pub path: str
+    pub args: Vec<str>
+    pub given: Vec<Given>
+    /// Text to print on stderr before the command runs.
+    pub notices: Vec<str>
+}
+
+pub enum Outcome {
+    Run(Parsed)
+    Help(str)
+    Version
+}
+
+/// A usage mistake, worded as Cobra words it. `unknown` is the word that named no command.
+pub struct Usage { pub msg: str, pub unknown: str = "" }
+
+pub fn Parsed.text(p: Parsed, name: str) -> str {
+    let out: str = ""
+    for g in p.given { if g.name == name { out = g.value.clone() } }
+    out
+}
+
+pub fn Parsed.on(p: Parsed, name: str) -> bool { p.text(name) == "true" }
+
+pub fn Parsed.has(p: Parsed, name: str) -> bool {
+    for g in p.given { if g.name == name { return true } }
+    false
+}
+
+/// Every value of a repeatable, comma-separated flag.
+pub fn Parsed.list(p: Parsed, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in p.given {
+        if g.name == name {
+            for part in g.value.split(",") { out.push(part.clone()) }
+        }
+    }
+    out
+}
+
+pub fn Parsed.arg(p: Parsed, i: u64) -> str {
+    if i < p.args.len() { p.args[i].clone() } else { "" }
+}
+
+pub fn global_flags() -> Vec<Flag> {
+    [
+        Flag { name: "no-hooks", short: "n", kind: .Bool, help: "Skip lifecycle hooks" },
+        Flag { name: "verbose", kind: .Bool, help: "Enable debug logging" },
+    ]
+}
+
+priv fn help_flag(name: str) -> Flag { Flag { name: "help", short: "h", kind: .Bool, help: "help for $name" } }
+
+priv fn last_word(path: str) -> str {
+    let words = path.split(" ")
+    words[words.len() - 1].clone()
+}
+
+priv fn find_command(cmds: Vec<Command>, path: str) -> Option<u64> {
+    for i in 0..cmds.len() {
+        if cmds[i].path == path { return .Some(i) }
+        let group = cmds[i].path[0..cmds[i].path.len() - last_word(cmds[i].path).len()].clone()
+        for a in cmds[i].aliases { if "$group$a" == path { return .Some(i) } }
+    }
+    .None
+}
+
+/// Every flag `cmd` accepts. A command's own flag hides a global one of the same name.
+priv fn accepted(cmds: Vec<Command>, at: Option<u64>) -> Vec<Flag> {
+    let out: Vec<Flag> = []
+    let label: str = "gw"
+    if at is .Some(i) {
+        for f in cmds[i].flags { out.push(f.clone()) }
+        label = last_word(cmds[i].path)
+    } else {
+        out.push(Flag { name: "version", short: "v", kind: .Bool, help: "version for gw" })
+    }
+    for g in global_flags() {
+        let shadowed = false
+        for f in out { if f.name == g.name { shadowed = true } }
+        if !shadowed { out.push(g.clone()) }
+    }
+    out.push(help_flag(label))
+    out
+}
+
+priv fn by_name(flags: Vec<Flag>, name: str) -> Option<Flag> {
+    for f in flags { if f.name == name { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn by_short(flags: Vec<Flag>, short: str) -> Option<Flag> {
+    for f in flags { if f.short == short && short.len() > 0 { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn spelled(f: Flag) -> str { if f.short.len() > 0 { "-${f.short}, --${f.name}" } else { "--${f.name}" } }
+
+priv fn checked(f: Flag, value: str) -> str fails { Usage } {
+    match f.kind {
+        .Bool => match value {
+            "1" | "t" | "T" | "true" | "TRUE" | "True" => "true",
+            "0" | "f" | "F" | "false" | "FALSE" | "False" => "false",
+            _ => fail Usage { msg: "invalid argument ${std.text.fmt_quoted(value)} for \"${spelled(f)}\" flag: strconv.ParseBool: parsing ${std.text.fmt_quoted(value)}: invalid syntax" },
+        },
+        .Int => {
+            let ok = try { let _ = std.num.parse_i64(value)?; true } catch { _ => false }
+            if !ok { fail Usage { msg: "invalid argument ${std.text.fmt_quoted(value)} for \"${spelled(f)}\" flag: strconv.ParseInt: parsing ${std.text.fmt_quoted(value)}: invalid syntax" } }
+            value.clone()
+        },
+        _ => value.clone(),
+    }
+}
+
+/// Picks the command `argv` names, skipping flags and their values, and returns the other words.
+priv fn route(cmds: Vec<Command>, argv: Vec<str>) -> (Option<u64>, Vec<str>) {
+    let at: Option<u64> = .None
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    let settled = false
+    while i < argv.len() {
+        let word = argv[i].clone()
+        i += 1
+        if settled { rest.push(word); continue }
+        if word == "--" { settled = true; rest.push(word); continue }
+        if word.starts_with("-") && word.len() > 1 {
+            rest.push(word.clone())
+            if takes_next(accepted(cmds, at), word) && i < argv.len() {
+                rest.push(argv[i].clone())
+                i += 1
+            }
+            continue
+        }
+        let path = if at is .Some(k) { "${cmds[k].path} $word" } else { word.clone() }
+        if find_command(cmds, path) is .Some(k) {
+            at = .Some(k)
+        } else {
+            settled = true
+            rest.push(word)
+        }
+    }
+    (at, rest)
+}
+
+/// What a shell should offer for a half-typed command line.
+pub enum Wanted {
+    /// Fixed words, each with an optional tab-separated description.
+    Words(Vec<str>)
+    /// A value of `flag`, or an operand when `flag` is empty, of the command at `path`.
+    Value { path: str, flag: str, args: Vec<str> }
+}
+
+pub fn complete(cmds: Vec<Command>, typed: Vec<str>) -> Wanted {
+    let cur: str = if typed.len() > 0 { typed[typed.len() - 1].clone() } else { "" }
+    let before = typed.slice(0, if typed.len() > 0 { typed.len() - 1 } else { 0 })
+    let (at, rest) = route(cmds, before)
+    let flags = accepted(cmds, at)
+    let path: str = if at is .Some(k) { cmds[k].path.clone() } else { "" }
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        let word = rest[i].clone()
+        i += 1
+        if !word.starts_with("-") { args.push(word); continue }
+        if takes_next(flags, word) {
+            if i == rest.len() {
+                let f = if word.starts_with("--") { by_name(flags, word[2..word.len()]) } else { by_short(flags, word[word.len() - 1..word.len()]) }
+                return .Value { path, flag: if f is .Some(x) { x.name.clone() } else { "?" }, args }
+            }
+            i += 1
+        }
+    }
+    let words: Vec<str> = []
+    if cur.starts_with("-") {
+        for f in flags {
+            if f.deprecated.len() > 0 { continue }
+            if "--${f.name}".starts_with(cur) { words.push("--${f.name}\t${f.help}") }
+            if f.short.len() > 0 && "-${f.short}".starts_with(cur) { words.push("-${f.short}\t${f.help}") }
+        }
+        return .Words(words)
+    }
+    let group = false
+    for c in cmds {
+        let name = last_word(c.path)
+        let child = if path.len() == 0 { !c.path.contains(" ") } else { c.path == "$path $name" }
+        if child { group = true }
+        if child && !c.hidden && args.len() == 0 && name.starts_with(cur) { words.push("$name\t${c.short}") }
+    }
+    if group { words.sort(); .Words(words) } else { .Value { path, flag: "", args } }
+}
+
+priv fn takes_next(flags: Vec<Flag>, word: str) -> bool {
+    if word.contains("=") { return false }
+    let found = if word.starts_with("--") { by_name(flags, word[2..word.len()]) } else { by_short(flags, word[word.len() - 1..word.len()]) }
+    if found is .Some(f) { !(f.kind is .Bool) } else { true }
+}
+
+/// Parses `argv`, the words after the program's name.
+pub fn parse(cmds: Vec<Command>, argv: Vec<str>) -> Outcome fails { Usage } {
+    if argv.len() > 0 && argv[0] == "help" {
+        let (at, _) = route(cmds, argv.slice(1, argv.len()))
+        return .Help(help(cmds, at))
+    }
+    let (at, rest) = route(cmds, argv)
+    let flags = accepted(cmds, at)
+    if at is .None {
+        // A word that names no command wins over a bad flag: it may be a plugin with its own flags.
+        let i: u64 = 0
+        while i < rest.len() && rest[i] != "--" {
+            if rest[i].starts_with("-") && rest[i].len() > 1 { i += if takes_next(flags, rest[i]) { 2 } else { 1 }; continue }
+            fail Usage { msg: "unknown command ${std.text.fmt_quoted(rest[i])} for \"gw\"${suggestions(cmds, rest[i])}", unknown: rest[i].clone() }
+        }
+    }
+    let p = Parsed { path: if at is .Some(k) { cmds[k].path.clone() } else { "" }, args: [], given: [], notices: [] }
+    let i: u64 = 0
+    while i < rest.len() {
+        let word = rest[i].clone()
+        i += 1
+        if word == "--" {
+            while i < rest.len() { p.args.push(rest[i].clone()); i += 1 }
+            break
+        }
+        if word.starts_with("--") {
+            let body = word[2..word.len()].clone()
+            let (name, inline) = match try std.text.split_once(body, "=") {
+                .Ok(pair) => (pair.before.clone(), Option<str>.Some(pair.after.clone())),
+                .Err(_) => (body.clone(), Option<str>.None),
+            }
+            let .Some(f) = by_name(flags, name) else { fail Usage { msg: "unknown flag: --$name" } }
+            let value: str = if inline is .Some(v) { v.clone() } else if f.kind is .Bool { "true" } else {
+                if i >= rest.len() { fail Usage { msg: "flag needs an argument: --$name" } }
+                i += 1
+                rest[i - 1].clone()
+            }
+            record(mut p, f, value)?
+            continue
+        }
+        if word.starts_with("-") && word.len() > 1 {
+            let j: u64 = 1
+            while j < word.len() {
+                let c = word[j..j + 1].clone()
+                let .Some(f) = by_short(flags, c) else { fail Usage { msg: "unknown shorthand flag: '$c' in -${word[j..word.len()]}" } }
+                j += 1
+                let value: str = "true"
+                if j < word.len() && word.byte(j) == '=' {
+                    value = word[j + 1..word.len()].clone()
+                    j = word.len()
+                } else if !(f.kind is .Bool) {
+                    if j < word.len() {
+                        value = word[j..word.len()].clone()
+                        j = word.len()
+                    } else {
+                        if i >= rest.len() { fail Usage { msg: "flag needs an argument: '$c' in -${word[j - 1..word.len()]}" } }
+                        value = rest[i].clone()
+                        i += 1
+                    }
+                }
+                record(mut p, f, value)?
+            }
+            continue
+        }
+        p.args.push(word)
+    }
+    if p.on("help") { return .Help(help(cmds, at)) }
+    let .Some(k) = at else {
+        if p.on("version") { return .Version }
+        return .Help(help(cmds, at))
+    }
+    if !cmds[k].runs { return .Help(help(cmds, at)) }
+    check_arity(cmds[k], p.args)?
+    .Run(p)
+}
+
+priv fn record(mut p: Parsed, f: Flag, value: str) fails { Usage } {
+    p.given.push(Given { name: f.name.clone(), value: checked(f, value)? })
+    if f.deprecated.len() > 0 { p.notices.push("Flag --${f.name} has been deprecated, ${f.deprecated}") }
+}
+
+priv fn check_arity(c: Command, args: Vec<str>) fails { Usage } {
+    let n = args.len()
+    match c.arity {
+        .Any => {},
+        .None => if n > 0 { fail Usage { msg: "unknown command ${std.text.fmt_quoted(args[0])} for \"gw ${c.path}\"" } },
+        .Max(m) => if n > m { fail Usage { msg: "accepts at most $m arg(s), received $n" } },
+        .Exact(m) => if n != m { fail Usage { msg: "accepts $m arg(s), received $n" } },
+        .Min(m) => if n < m { fail Usage { msg: "requires at least $m arg(s), only received $n" } },
+    }
+}
+
+priv fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let cost: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            let best = std.num.min(std.num.min(row[j] + 1, row[j + 1] + 1), diagonal + cost)
+            diagonal = row[j + 1]
+            row[j + 1] = best
+        }
+    }
+    row[b.len()]
+}
+
+priv fn suggestions(cmds: Vec<Command>, typed: str) -> str {
+    let out: str = ""
+    let low = std.text.lower(typed)
+    for c in cmds {
+        if c.hidden || c.path.contains(" ") || c.path == "help" { continue }
+        if distance(low, c.path) <= 2 || c.path.starts_with(low) { out.push("\t${c.path}\n") }
+    }
+    if out.len() == 0 { "" } else { "\n\nDid you mean this?\n$out" }
+}
+
+priv fn sort_flags(mut flags: Vec<Flag>) { flags.sort_by({ a, b => std.text.cmp(a.name, b.name) }) }
+
+priv fn flag_table(flags: Vec<Flag>) -> str {
+    let left: Vec<str> = []
+    let width: u64 = 0
+    for f in flags {
+        let s: str = if f.short.len() > 0 { "  -${f.short}, --${f.name}" } else { "      --${f.name}" }
+        match f.kind { .Bool => {}, .Text => s.push(" string"), .List => s.push(" strings"), .Int => s.push(" int") }
+        width = std.num.max(width, s.len())
+        left.push(s)
+    }
+    let out: str = ""
+    for i in 0..flags.len() {
+        std.text.push_pad_end(mut out, left[i], width, std.text.Char(32))
+        out.push("   ${flags[i].help}")
+        if flags[i].default.len() > 0 {
+            if flags[i].kind is .Text { out.push(" (default ${std.text.fmt_quoted(flags[i].default)})") } else { out.push(" (default ${flags[i].default})") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The help page of the command at `at`, or of `gw` itself.
+pub fn help(cmds: Vec<Command>, at: Option<u64>) -> str {
+    let path: str = ""
+    let usage: str = ""
+    let about: str = "Manages multi-repo worktree-based workspaces"
+    let runs = true
+    let aliases: str = ""
+    let own: Vec<Flag> = []
+    if at is .Some(i) {
+        let c = cmds[i].clone()
+        path = c.path.clone()
+        about = if c.long.len() > 0 { c.long.clone() } else { c.short.clone() }
+        runs = c.runs
+        if c.aliases.len() > 0 { aliases = "\nAliases:\n  ${last_word(c.path)}, ${std.text.join(c.aliases, ", ")}\n" }
+        usage = if c.operands.len() > 0 { " ${c.path} ${c.operands}" } else { " ${c.path}" }
+        for f in c.flags { if f.deprecated.len() == 0 { own.push(f.clone()) } }
+        own.push(help_flag(last_word(c.path)))
+    } else {
+        own = accepted(cmds, .None)
+    }
+    sort_flags(mut own)
+    let children: Vec<u64> = []
+    let width: u64 = 11
+    for i in 0..cmds.len() {
+        let p = cmds[i].path.clone()
+        let child = if path.len() == 0 { !p.contains(" ") } else { p.starts_with("$path ") }
+        if !child { continue }
+        // Cobra counts hidden commands when it sizes the column.
+        width = std.num.max(width, last_word(p).len())
+        if !cmds[i].hidden { children.push(i) }
+    }
+    let out: str = "$about\n\nUsage:\n"
+    if runs { out.push("  gw$usage [flags]\n") }
+    if children.len() > 0 {
+        out.push("  gw${if path.len() > 0 { " $path" } else { "" }} [command]\n") }
+    out.push(aliases)
+    if children.len() > 0 {
+        out.push("\nAvailable Commands:\n")
+        children.sort_by({ a, b => std.text.cmp(cmds[a].path, cmds[b].path) })
+        for i in children {
+            out.push("  ")
+            std.text.push_pad_end(mut out, last_word(cmds[i].path), width, std.text.Char(32))
+            out.push(" ${cmds[i].short}\n")
+        }
+    }
+    out.push("\nFlags:\n${flag_table(own)}")
+    if at is .Some(_) {
+        let inherited: Vec<Flag> = []
+        for g in global_flags() { if by_name(own, g.name) is .None { inherited.push(g.clone()) } }
+        out.push("\nGlobal Flags:\n${flag_table(inherited)}")
+    }
+    if children.len() > 0 {
+        out.push("\nUse \"gw${if path.len() > 0 { " $path" } else { "" }} [command] --help\" for more information about a command.\n")
+    }
+    out
+}

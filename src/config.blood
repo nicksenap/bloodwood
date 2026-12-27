@@ -1,0 +1,214 @@
+/// Reads and writes `~/.grove/config.toml` in the layout the Go `gw` writes.
+namespace gw.config
+
+pub fn path() -> str needs { gw.User } { std.path.join(gw.grove_dir(), "config.toml") }
+
+pub fn default_workspace_dir() -> str needs { gw.User } { std.path.join(gw.grove_dir(), "workspaces") }
+
+priv fn bad(key: str, want: str) -> gw.Error { gw.Error { msg: "parsing config: $key must be $want" } }
+
+priv fn text_at(doc: toml.Value, key: str) -> str fails { gw.Error } {
+    match doc.get(key) {
+        .None => "",
+        .Some(.Str { v }) => v.clone(),
+        .Some(_) => fail bad(key, "a string"),
+    }
+}
+
+/// The strings of an array, or of one bare string when `single` is set.
+priv fn texts_at(doc: toml.Value, key: str, single: bool) -> Vec<str> fails { gw.Error } {
+    let out: Vec<str> = []
+    match doc.get(key) {
+        .None => {},
+        .Some(.Str { v }) if single => out.push(v.clone()),
+        .Some(.Array { items }) => {
+            for item in items {
+                match item {
+                    .Str { v } => out.push(v.clone()),
+                    _ => fail bad(key, "a list of strings"),
+                }
+            }
+        },
+        .Some(_) => fail bad(key, "a list of strings"),
+    }
+    out
+}
+
+priv fn table_at(doc: toml.Value, key: str) -> Vec<toml.Entry> fails { gw.Error } {
+    match doc.get(key) {
+        .None => [],
+        .Some(.Table { entries }) => entries.clone(),
+        .Some(_) => fail bad(key, "a table"),
+    }
+}
+
+priv fn parse_toml(text: str, what: str) -> toml.Value fails { gw.Error } {
+    try { toml.parse(text)? } catch { e => fail gw.Error { msg: "parsing $what: toml: line ${e.line}: ${e.msg}" } }
+}
+
+pub fn parse(text: str) -> gw.models.Config fails { gw.Error } {
+    let doc = parse_toml(text, "config")?
+    let cfg = gw.models.Config {
+        repo_dirs: texts_at(doc, "repo_dirs", false)?,
+        workspace_dir: text_at(doc, "workspace_dir")?,
+        state_dir: text_at(doc, "state_dir")?,
+        repos_dir: text_at(doc, "repos_dir")?,
+    }
+    cfg.preset_table = doc.get("presets") is .Some(_)
+    cfg.hook_table = doc.get("hooks") is .Some(_)
+    for e in table_at(doc, "presets")? {
+        cfg.presets.push(gw.models.Preset { name: e.key.clone(), repos: texts_at(e.value, "repos", false)? })
+    }
+    for e in table_at(doc, "hooks")? {
+        let h = gw.models.Hook { name: e.key.clone() }
+        match e.value {
+            .Str { v } => h.command = v.clone(),
+            .Table { .. } => {
+                h.command = e.value.get_str("command") ?? ""
+                h.description = e.value.get_str("description") ?? ""
+                h.stream = e.value.get_bool("stream") ?? false
+                h.timeout = e.value.get_str("timeout") ?? ""
+                h.on_failure = e.value.get_str("on_failure") ?? ""
+            },
+            _ => fail gw.Error { msg: "parsing config: expected a hook command string or table for ${e.key}" },
+        }
+        cfg.hooks.push(h)
+    }
+    cfg
+}
+
+pub fn parse_repo(text: str, what: str) -> gw.models.RepoConfig fails { gw.Error } {
+    let doc = parse_toml(text, what)?
+    gw.models.RepoConfig {
+        base_branch: text_at(doc, "base_branch")?,
+        setup: texts_at(doc, "setup", true)?,
+        pre_sync: text_at(doc, "pre_sync")?,
+        post_sync: text_at(doc, "post_sync")?,
+        teardown: text_at(doc, "teardown")?,
+    }
+}
+
+/// `s` as a TOML basic string.
+priv fn quoted(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        match c {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            _ => if c < 32 || c == 127 { out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}") } else { std.text.push_scalar(mut out, c) },
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn key(s: str) -> str { if is_bare(s) { s.clone() } else { quoted(s) } }
+
+/// Whether `s` holds only `a-z A-Z 0-9 _ -`: a bare TOML key, and the rule for preset names.
+pub fn is_bare(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false }
+    }
+    s.len() > 0
+}
+
+priv fn quoted_list(xs: Vec<str>) -> str { "[${std.text.join([quoted(x) for x in xs], ", ")}]" }
+
+pub fn render(cfg: gw.models.Config) -> str {
+    let out: str = "repo_dirs = ${quoted_list(cfg.repo_dirs)}\nworkspace_dir = ${quoted(cfg.workspace_dir)}\n"
+    if cfg.state_dir.len() > 0 { out.push("state_dir = ${quoted(cfg.state_dir)}\n") }
+    out.push("repos_dir = ${quoted(cfg.repos_dir)}\n")
+    let presets = cfg.presets.clone()
+    presets.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    if presets.len() > 0 || cfg.preset_table { out.push("\n[presets]\n") }
+    for p in presets { out.push("  [presets.${key(p.name)}]\n    repos = ${quoted_list(p.repos)}\n") }
+    let hooks = cfg.hooks.clone()
+    hooks.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    if hooks.len() > 0 || cfg.hook_table { out.push("\n[hooks]\n") }
+    for h in hooks {
+        let fields: Vec<str> = ["command = ${quoted(h.command)}"]
+        if h.description.len() > 0 { fields.push("description = ${quoted(h.description)}") }
+        if h.stream { fields.push("stream = true") }
+        if h.timeout.len() > 0 { fields.push("timeout = ${quoted(h.timeout)}") }
+        if h.on_failure.len() > 0 { fields.push("on_failure = ${quoted(h.on_failure)}") }
+        let value = if fields.len() == 1 { quoted(h.command) } else { "{${std.text.join(fields, ", ")}}" }
+        out.push("  ${key(h.name)} = $value\n")
+    }
+    out
+}
+
+pub fn save(cfg: gw.models.Config) needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    for p in cfg.presets {
+        if !is_bare(p.name) { fail gw.Error { msg: "invalid preset name ${std.text.fmt_quoted(p.name)}: must match [a-zA-Z0-9_-]+" } }
+    }
+    try {
+        std.sys.Fs.make_dir_all(gw.grove_dir())?
+        std.sys.Fs.write_atomic(path(), render(cfg))?
+    } catch { e => fail gw.io_error("write", e) }
+}
+
+/// The config with its defaults filled in, or `.None` before `gw init`.
+pub fn load() -> Option<gw.models.Config> needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    let text = try { std.sys.Fs.read_text(path())? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, path } => fail gw.io_error("open", std.sys.io(kind, path)),
+        std.Malformed { .. } => fail gw.Error { msg: "parsing config: ${path()} is not valid UTF-8" },
+    }
+    let cfg = parse(text)?
+    if cfg.repos_dir.len() > 0 && cfg.repo_dirs.len() == 0 {
+        cfg.repo_dirs.push(cfg.repos_dir.clone())
+        cfg.repos_dir = ""
+        try { save(cfg)? } catch { e => fail gw.Error { msg: "migrating config: ${e.msg}" } }
+    }
+    if cfg.workspace_dir.len() == 0 { cfg.workspace_dir = default_workspace_dir() }
+    if cfg.state_dir.len() == 0 { cfg.state_dir = gw.grove_dir() }
+    if cfg.state_dir.starts_with("~/") {
+        cfg.state_dir = std.path.join(gw.User.home(), cfg.state_dir[2..cfg.state_dir.len()].clone())
+    }
+    // A relative path would give every directory gw runs in its own state.
+    if !cfg.state_dir.starts_with("/") {
+        fail gw.Error { msg: "state_dir ${std.text.fmt_quoted(cfg.state_dir)} in ${path()} must be an absolute path or begin with ~/" }
+    }
+    .Some(cfg)
+}
+
+/// The config, or a failure telling the user to run `gw init`.
+pub fn require() -> gw.models.Config needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    let .Some(cfg) = load()? else { fail gw.Error { msg: "Grove not initialized. Run: gw init <repo-dir>" } }
+    cfg
+}
+
+/// Adds `dirs` to the configured repo directories, creating the config if there is none.
+pub fn init(dirs: Vec<str>) -> gw.models.Config needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    let cfg = load()? ?? gw.models.Config { workspace_dir: default_workspace_dir(), preset_table: true }
+    for d in dirs {
+        let abs = gw.workspace.absolute(d)?
+        if !(std.sys.Fs.exists(abs) ?? false) { fail gw.Error { msg: "directory does not exist: $abs" } }
+        if !cfg.repo_dirs.contains(abs) { cfg.repo_dirs.push(abs) }
+    }
+    try {
+        std.sys.Fs.make_dir_all(gw.grove_dir())?
+        std.sys.Fs.make_dir_all(cfg.workspace_dir)?
+    } catch { e => fail gw.io_error("mkdir", e) }
+    save(cfg)?
+    cfg
+}
+
+pub fn preset(cfg: gw.models.Config, name: str) -> Option<Vec<str>> {
+    for p in cfg.presets { if p.name == name { return .Some(p.repos.clone()) } }
+    .None
+}
+
+/// The directories commands work in: configured, or the defaults before `gw init`.
+pub struct Dirs { pub workspaces: str, pub state: str }
+
+pub fn dirs() -> Dirs needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    match load()? {
+        .Some(cfg) => Dirs { workspaces: cfg.workspace_dir.clone(), state: cfg.state_dir.clone() },
+        .None => Dirs { workspaces: default_workspace_dir(), state: gw.grove_dir() },
+    }
+}

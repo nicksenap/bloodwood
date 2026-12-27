@@ -1,0 +1,653 @@
+/// The commands that change workspaces, repos, presets and plugins. Failing with an empty message
+/// ends the command quietly, as when the user backs out of a menu.
+namespace gw.commands
+
+priv fn quit() -> gw.Error { gw.Error { msg: "" } }
+
+/// Runs `p` and returns its stdout, for a terminal `width` columns wide.
+pub fn run(p: gw.cli.Parsed, width: u64) -> str needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    match p.path {
+        "init" => init(p)?,
+        "create" => create(p)?,
+        "delete" | "ws delete" => delete(p)?,
+        "prune" => return prune(p, width)?,
+        "prune branches" => return prune_branches(p, width)?,
+        "go" => return go(p)?,
+        "add-repo" => add_repo(p)?,
+        "remove-repo" => remove_repo(p)?,
+        "repos" => return repos(p, width)?,
+        "rename" => rename(p)?,
+        "sync" => gw.ops.sync(gw.workspace.select(p.arg(0))?),
+        "reset" => gw.ops.reset(gw.workspace.select(p.arg(0))?, p.on("discard")),
+        "stats" => stats(),
+        "shell-init" => return if p.text("shell") == "nu" || p.text("shell") == "nushell" { gw.shell.NUSHELL } else { gw.shell.BASH },
+        "completion bash" => return gw.shell.COMPLETE_BASH,
+        "completion zsh" => return gw.shell.COMPLETE_ZSH,
+        "completion fish" => return gw.shell.COMPLETE_FISH,
+        "preset add" => preset_add(p)?,
+        "preset list" => return preset_list(p, width)?,
+        "preset show" => return preset_show(p)?,
+        "preset remove" => preset_remove(p)?,
+        "add-dir" => add_dir(p)?,
+        "remove-dir" => remove_dir(p)?,
+        "plugin" => return gw.cli.help(gw.commands(), .Some(plugin_index())),
+        "plugin install" => gw.plugin.install(p.arg(0))?,
+        "plugin search" => return plugin_search(p, width),
+        "plugin list" => return plugin_list(p, width),
+        "plugin remove" => {
+            gw.plugin.remove(p.arg(0))?
+            gw.console.success("Removed plugin ${p.arg(0)}")
+        },
+        "plugin upgrade" => gw.plugin.upgrade(p.arg(0))?,
+        "bug-report" => return bug_report(p),
+        "unlink-trash" => {
+            if (try gw.ops.unlink(p.arg(0))) is .Err(e) {
+                gw.log.warn("unlink-trash ${p.arg(0)}: ${e.msg}")
+                fail gw.Error { msg: e.msg.clone() }
+            }
+        },
+        _ => fail gw.Error { msg: "gw ${p.path} is not a command" },
+    }
+    ""
+}
+
+priv fn plugin_index() -> u64 {
+    let all = gw.commands()
+    for i in 0..all.len() { if all[i].path == "plugin" { return i } }
+    0
+}
+
+priv fn init(p: gw.cli.Parsed) needs { gw.App } fails { gw.Error } {
+    let cfg = gw.config.init(p.args)?
+    gw.console.success("Initialized Grove")
+    let n = gw.discover.repos(cfg.repo_dirs).len()
+    if n > 0 { gw.console.info("Found $n repo(s) in configured directories") }
+}
+
+priv fn trimmed(xs: Vec<str>) -> Vec<str> { [x.trim() for x in xs] }
+
+priv fn unique_repos(cfg: gw.models.Config) -> Vec<gw.discover.Repo> needs { gw.App } { gw.discover.unique(gw.discover.repos(cfg.repo_dirs)) }
+
+/// Turns repo names and git URLs into repos, cloning the URLs into the first repo directory.
+priv fn picks(cfg: gw.models.Config, known: Vec<gw.discover.Repo>, names: Vec<str>) -> Vec<gw.ops.Pick> needs { gw.App } fails { gw.Error } {
+    let out: Vec<gw.ops.Pick> = []
+    for n in names {
+        let have: Option<str> = .None
+        if gw.git.is_url(n) {
+            if cfg.repo_dirs.len() == 0 { fail gw.Error { msg: "No repo_dirs configured — cannot clone remote repo" } }
+            gw.console.info("Cloning $n ...")
+            let c = gw.git.clone(n, cfg.repo_dirs[0])?
+            for r in known { if r.name == c.name && r.path != c.path { fail gw.Error { msg: "repo name conflict: ${c.name} already exists locally at ${r.path}" } } }
+            gw.console.success("Cloned ${c.name} into ${c.path}")
+            out.push(gw.ops.Pick { name: c.name.clone(), path: c.path.clone() })
+            continue
+        }
+        for r in known { if r.name == n { have = .Some(r.path.clone()) } }
+        out.push(gw.ops.Pick { name: n.clone(), path: have ?? "" })
+    }
+    out
+}
+
+priv fn missing_pick(xs: Vec<gw.ops.Pick>) -> Option<str> {
+    for x in xs { if x.path.len() == 0 { return .Some(x.name.clone()) } }
+    .None
+}
+
+priv fn create(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let cfg = gw.config.require()?
+    let known = unique_repos(cfg)
+    let all: Vec<str> = [r.name.clone() for r in known]
+    let names: Vec<str> = if p.text("preset").len() > 0 {
+        let .Some(found) = gw.config.preset(cfg, p.text("preset")) else { fail gw.Error { msg: "Preset not found: ${p.text("preset")}" } }
+        found
+    } else if p.on("all") { all.clone() } else if p.has("repos") { trimmed(p.list("repos")) } else { ask_repos(cfg, all)? }
+    let chosen = picks(cfg, known, names)?
+    if missing_pick(chosen) is .Some(n) { fail gw.Error { msg: "Unknown repo: $n. Available: ${std.text.join(all, ", ")}" } }
+    let name = p.arg(0)
+    let branch = p.text("branch")
+    if branch.len() == 0 {
+        if std.sys.Stdio.is_tty(0) { branch = gw.console.prompt("Branch name", name) }
+        if branch.len() == 0 { fail gw.Error { msg: "Branch is required: --branch / -b" } }
+    }
+    if name.len() == 0 { name = std.text.trim_matches(branch.replace("/", "-").replace(" ", "-"), "-") }
+    let plan = gw.ops.Plan { name: name.clone(), branch: branch.clone(), repos: chosen, track: p.on("track") }
+    if p.text("source-url").len() > 0 || p.text("source-provider").len() > 0 {
+        plan.source = .Some(gw.models.Source { provider: p.text("source-provider"), url: p.text("source-url"), r#ref: p.text("source-ref"), title: p.text("source-title") })
+    }
+    // Before --replace deletes anything, so a failing resolver leaves everything as it was.
+    gw.ops.resolve_branch(mut plan)?
+    let replaced: str = ""
+    if p.on("replace") {
+        let .Some(w) = current()? else { fail gw.Error { msg: "--replace requires running from inside an existing workspace" } }
+        if w.name == name { fail gw.Error { msg: "--replace would collide: new workspace name matches the current one ($name). Pass a different NAME." } }
+        if !p.on("force") && !gw.console.confirm("Delete workspace ${w.name} and replace with $name?") { fail quit() }
+        gw.console.info("Replacing workspace: deleting ${w.name}")
+        try { gw.ops.delete(w.name)? } catch { e => fail gw.Error { msg: "failed to delete current workspace: ${e.msg}" } }
+        replaced = w.name.clone()
+    }
+    let broke: str = try { gw.ops.create(plan)?; "" } catch { e => e.msg }
+    if plan.branch != branch && (try gw.ops.recorded(name)) is .Ok(_) { gw.console.info("Branch: ${plan.branch} (from resolve_branch)") }
+    if broke.len() > 0 {
+        fail gw.Error { msg: if replaced.len() > 0 { "failed to create new workspace (old workspace $replaced was already deleted): $broke" } else { broke } }
+    }
+}
+
+/// The workspace holding the current directory.
+priv fn current() -> Option<gw.models.Workspace> needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    gw.state.containing(gw.state.load(gw.config.dirs()?.state)?, gw.workspace.cwd()?)
+}
+
+priv const PRESETS: str = "Presets"
+
+/// The pages of the create menu: presets, recently used repos, and all repos.
+pub fn create_tabs(cfg: gw.models.Config, recent: Vec<str>, all: Vec<str>) -> Vec<gw.picker.Tab> {
+    let out: Vec<gw.picker.Tab> = []
+    let presets = cfg.presets.clone()
+    presets.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    if presets.len() > 0 { out.push(gw.picker.Tab { title: PRESETS, choices: ["${x.name}  (${std.text.join(x.repos, ", ")})" for x in presets] }) }
+    let latest: Vec<str> = []
+    for r in recent { if all.contains(r) && latest.len() < 10 { latest.push(r.clone()) } }
+    if latest.len() > 0 { out.push(gw.picker.Tab { title: "Latest", choices: latest, multi: true }) }
+    if all.len() > 0 {
+        let rows: Vec<str> = [gw.picker.ALL]
+        for r in all { rows.push(r.clone()) }
+        out.push(gw.picker.Tab { title: "All repos", choices: rows, multi: true })
+    }
+    out
+}
+
+priv fn ask_repos(cfg: gw.models.Config, all: Vec<str>) -> Vec<str> needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let tabs = create_tabs(cfg, gw.stats.recent_repos(gw.stats.load()), all)
+    let .Some(c) = gw.picker.tabs("Select repos for workspace:", tabs)? else { fail quit() }
+    if tabs[c.tab].title == PRESETS {
+        let name = (std.text.split_once(c.picked[0], "  (") ?? std.text.Pair { before: "", after: "" }).before
+        return gw.config.preset(cfg, name) ?? []
+    }
+    if c.picked.contains(gw.picker.ALL) { return all.clone() }
+    if cfg.presets.len() == 0 && c.picked.len() < all.len() && gw.console.confirm("Save this selection as a preset?") {
+        let name = gw.console.prompt("Preset name", "")
+        if name.len() > 0 {
+            let changed = cfg.clone()
+            changed.presets.push(gw.models.Preset { name: name.clone(), repos: c.picked.clone() })
+            match try gw.config.save(changed) {
+                .Ok(_) => gw.console.success("Saved preset ${std.text.fmt_quoted(name)}"),
+                .Err(e) => gw.console.warning("Could not save preset: ${e.msg}"),
+            }
+        }
+    }
+    c.picked.clone()
+}
+
+/// Workspace names to delete: the operands, or stdin's lines when the user confirmed with --yes.
+priv fn doomed(p: gw.cli.Parsed) -> Vec<str> needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let raw: Vec<str> = p.args.clone()
+    if p.on("stdin") {
+        if raw.len() > 0 { fail gw.Error { msg: "workspace arguments cannot be combined with --stdin" } }
+        if !p.on("yes") { fail gw.Error { msg: "--yes is required when deleting workspaces from --stdin" } }
+        let bytes = try { std.sys.Stdio.read_all_bytes(16_777_216)? } catch { e => fail gw.Error { msg: "reading workspace names from stdin: $e" } }
+        raw = std.text.from_utf8_lossy(bytes.view_of()).lines()
+    } else if raw.len() == 0 {
+        let all = gw.state.load(gw.config.dirs()?.state)?
+        if all.len() == 0 { fail gw.Error { msg: "No workspaces to delete" } }
+        return gw.picker.many("Select workspaces to delete:", [w.name.clone() for w in all])? ?? []
+    } else if p.on("yes") { fail gw.Error { msg: "--yes only applies with --stdin" } }
+    let out: Vec<str> = []
+    for r in raw { let n = r.trim(); if n.len() > 0 && !out.contains(n) { out.push(n) } }
+    if out.len() == 0 && p.on("stdin") { fail gw.Error { msg: "no workspace names received on stdin" } }
+    out
+}
+
+priv fn delete(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    for n in doomed(p)? { gw.ops.delete(n)? }
+}
+
+/// A `--min-age` value in seconds: a number with `h`, `d` or `w`, or a bare number of days.
+pub fn min_age(value: str) -> i64 fails { gw.Error } {
+    let v = value.trim()
+    if v.len() == 0 { fail gw.Error { msg: "--min-age is required (e.g. 7d, 2w, 12h)" } }
+    let last = v.byte(v.len() - 1)
+    let bare = std.text.is_ascii_digit(last)
+    let digits: str = if bare { v.clone() } else { v[0..v.floor_char_boundary(v.len() - 1)].clone() }
+    let bad = "invalid --min-age ${std.text.fmt_quoted(value)}"
+    let number: Option<i64> = try std.num.parse_i64(digits)
+    let .Some(n) = number else { fail gw.Error { msg: "$bad: expected <number>[h|d|w] (e.g. 7d)" } }
+    if n < 0 { fail gw.Error { msg: "--min-age must be >= 0" } }
+    if n > 1_000_000 { fail gw.Error { msg: "$bad: too large" } }
+    if bare { return n * 86400 }
+    match last {
+        'h' => n * 3600,
+        'd' => n * 86400,
+        'w' => n * 604800,
+        _ => fail gw.Error { msg: "$bad: unit must be h, d, or w" },
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct Old {
+    pub name: str
+    pub branch: str
+    pub created_at: str
+    pub age_days: i64
+    /// The workspace's directory is gone, so its age does not matter.
+    pub missing: bool
+    @std.Json(omit_empty: true)
+    pub error: str = ""
+}
+
+/// Workspaces at least `age` seconds old at `now`, or whose directory is gone.
+pub fn old_workspaces(all: Vec<gw.models.Workspace>, age: i64, now: i64) -> Vec<Old> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Old> = []
+    for w in all {
+        let gone = w.path.len() > 0 && gw.workspace.missing(w.path)
+        let o = Old { name: w.name.clone(), branch: w.branch.clone(), created_at: w.created_at.clone(), age_days: 0, missing: gone }
+        let old = false
+        if gw.stats.seconds(w.created_at) is .Some(wall) {
+            let made = wall - (std.sys.Clock.zone_offset(std.time.Timestamp { ns: wall * 1_000_000_000 }) ?? 0)
+            o.age_days = (now - made) / 86400
+            old = now - made >= age
+        }
+        if old || gone { out.push(o) }
+    }
+    out
+}
+
+priv fn prune(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } fails { gw.Error } {
+    let given: str = if p.has("min-age") { p.text("min-age") } else { "7d" }
+    let age = min_age(given)?
+    let found = old_workspaces(gw.state.load(gw.config.dirs()?.state)?, age, std.sys.Clock.wall().ns / 1_000_000_000)
+    let errors: Vec<str> = []
+    if p.on("yes") {
+        for o in mut found {
+            if (try gw.ops.delete(o.name)) is .Err(e) {
+                o.error = e.msg.clone()
+                errors.push("${o.name}: ${e.msg}")
+            }
+        }
+    }
+    let out: str = ""
+    if p.on("json") { out = gw.output.json(found) } else if found.len() == 0 {
+        gw.console.info("No workspaces older than $given or with missing directories.")
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for o in found {
+            let notes: Vec<str> = []
+            if o.missing { notes.push("directory missing") }
+            if o.error.len() > 0 { notes.push("FAILED: ${o.error}") } else if p.on("yes") { notes.push("deleted") }
+            rows.push([o.name.clone(), o.branch.clone(), o.created_at[0..o.created_at.floor_char_boundary(std.num.min(10, o.created_at.len()))].clone(), "${o.age_days}d", std.text.join(notes, "; ")])
+        }
+        std.sys.Stdio.write_out(gw.output.table(["Name", "Branch", "Created", "Age", "Note"], rows, width)) ?? ()
+        if !p.on("yes") { gw.console.info("Pass --yes to delete ${found.len()} workspace(s).") } else if errors.len() > 0 {
+            gw.console.warning("Deleted ${found.len() - errors.len()} workspace(s), ${errors.len()} failed.")
+        }
+    }
+    finish(out, errors)?
+}
+
+/// Prints `out` and then fails when there are errors, else returns it.
+priv fn finish(out: str, errors: Vec<str>) -> str needs { std.sys.Stdio } fails { gw.Error } {
+    if errors.len() == 0 { return out.clone() }
+    std.sys.Stdio.write_out(out) ?? ()
+    fail gw.Error { msg: std.text.join(errors, "\n") }
+}
+
+priv fn prune_branches(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } fails { gw.Error } {
+    let cfg = gw.config.require()?
+    let survey = gw.ops.stale_branches(unique_repos(cfg), gw.state.load(cfg.state_dir)?, p.on("fetch"), p.on("gone"))
+    for e in survey.errors { gw.console.warning(e) }
+    let shown: Vec<gw.ops.Stale> = []
+    let errors: Vec<str> = []
+    for s in survey.found {
+        if p.on("yes") {
+            // A gone branch may hold unmerged commits, so only it needs force.
+            match gw.git.delete_branch(s.path, s.branch, s.reason == "gone") {
+                .Deleted => shown.push(s.clone()),
+                .Kept(why) | .Failed(why) => errors.push("${s.repo}: ${s.branch}: $why"),
+            }
+        } else { shown.push(s.clone()) }
+    }
+    if p.on("json") { return finish(gw.output.json(shown), errors)? }
+    if shown.len() == 0 {
+        gw.console.info("No stale branches.")
+        return finish("", errors)?
+    }
+    let rows: Vec<Vec<str>> = []
+    for s in shown { rows.push([s.repo.clone(), s.branch.clone(), if s.base.len() > 0 { "${s.reason} into ${s.base}" } else { s.reason.clone() }]) }
+    std.sys.Stdio.write_out(gw.output.table(["Repo", "Branch", "Reason"], rows, width)) ?? ()
+    if p.on("yes") { gw.console.success("Deleted ${shown.len()} branch(es).") } else { gw.console.info("Pass --yes to delete ${shown.len()} branch(es).") }
+    finish("", errors)?
+}
+
+/// Deletes the workspace being left. Its failure must stop the navigation.
+priv fn leave(name: str) needs { gw.App } fails { gw.Error } {
+    try { gw.ops.delete(name)? } catch {
+        e => {
+            gw.console.error(e.msg)
+            fail gw.Error { msg: "deleting workspace $name: exit status 1" }
+        },
+    }
+}
+
+priv const BACK: str = "← back to repos dir"
+
+/// Prints where the shell should go. Only the path goes to stdout.
+priv fn go(p: gw.cli.Parsed) -> str needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let here = current()?
+    if p.on("close-tab") {
+        if p.on("delete") && here is .Some(w) { leave(w.name)? }
+        if gw.hooks.find("on_close") is .None {
+            fail gw.Error { msg: "No on_close hook configured. Set one in ~/.grove/config.toml:\n\n  [hooks]\n  on_close = \"gw zellij close-pane\"" }
+        }
+        // Without a workspace to describe, the hook's placeholders are empty. Any failure is final.
+        if gw.hooks.fire("on_close", gw.hooks.Vars {}) is .Some(f) { fail gw.Error { msg: f.msg.clone() } }
+        return ""
+    }
+    if p.on("back") {
+        let .Some(w) = here else { fail gw.Error { msg: "Not inside a workspace" } }
+        if w.repos.len() == 0 { fail gw.Error { msg: "Workspace has no repos" } }
+        let parents: Vec<str> = []
+        for r in w.repos { let d = gw.workspace.parent(r.source_repo); if !parents.contains(d) { parents.push(d) } }
+        let .Some(to) = gw.picker.one("Select repo directory:", parents)? else { fail quit() }
+        if p.on("delete") { leave(w.name)? }
+        return to
+    }
+    let all = gw.state.load(gw.config.dirs()?.state)?
+    let name = p.arg(0)
+    if name.len() == 0 {
+        if all.len() == 0 { fail gw.Error { msg: "No workspaces. Create one first: gw create ..." } }
+        let on: str = if here is .Some(w) { w.name.clone() } else { "" }
+        let rows: Vec<str> = [if w.name == on { "${w.name}  (current)" } else { w.name.clone() } for w in all]
+        if on.len() > 0 { rows.push(BACK.clone()) }
+        let .Some(picked) = gw.picker.one("Select workspace", rows)? else { fail quit() }
+        if picked == BACK {
+            let dirs = gw.config.require()?.repo_dirs
+            if dirs.len() == 0 { fail gw.Error { msg: "No repo dirs configured. Run: gw add-dir <path>" } }
+            let .Some(to) = gw.picker.one("Select repo directory", dirs)? else { fail quit() }
+            return to
+        }
+        name = std.text.strip_suffix(picked, "  (current)") ?? picked.clone()
+    }
+    if name.starts_with("/") { return name }
+    let .Some(to) = gw.state.find(all, name) else { fail gw.Error { msg: "Workspace not found: $name" } }
+    if p.on("delete") && here is .Some(w) {
+        if w.name == to.name { gw.console.warning("Cannot delete workspace you're navigating to") } else { leave(w.name)? }
+    }
+    to.path.clone()
+}
+
+priv fn add_repo(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let w = gw.workspace.select(p.arg(0))?
+    let cfg = gw.config.require()?
+    let known = unique_repos(cfg)
+    let names = trimmed(p.list("repos"))
+    if !p.has("repos") {
+        let have: Vec<str> = [r.repo_name.clone() for r in w.repos]
+        let free: Vec<str> = []
+        for r in known { if !have.contains(r.name) { free.push(r.name.clone()) } }
+        if free.len() == 0 { fail gw.Error { msg: "All discovered repos are already in the workspace" } }
+        let .Some(picked) = gw.picker.many("Select repos to add:", free)? else { fail quit() }
+        names = picked
+    }
+    let chosen = picks(cfg, known, names)?
+    let new: Vec<gw.ops.Pick> = []
+    for c in chosen { for_new(w, c, mut new) }
+    if missing_pick(new) is .Some(n) {
+        gw.console.info("Adding ${new.len()} ${if new.len() == 1 { "repo" } else { "repos" }} to ${w.name}. Please wait.")
+        fail gw.Error { msg: "repo $n not found" }
+    }
+    gw.ops.add_repos(w.name, chosen)?
+}
+
+priv fn for_new(w: gw.models.Workspace, c: gw.ops.Pick, mut out: Vec<gw.ops.Pick>) {
+    for r in w.repos { if r.repo_name == c.name { return } }
+    out.push(c.clone())
+}
+
+priv fn remove_repo(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let w = gw.workspace.select(p.arg(0))?
+    let names = trimmed(p.list("repos"))
+    if !p.has("repos") {
+        if w.repos.len() == 0 { fail gw.Error { msg: "No repos in workspace" } }
+        let .Some(picked) = gw.picker.many("Select repos to remove:", [r.repo_name.clone() for r in w.repos])? else { fail quit() }
+        names = picked
+    }
+    if !p.on("force") && !gw.console.confirm("Remove ${std.text.join(names, ", ")} from ${w.name}?") { return }
+    gw.ops.remove_repos(w.name, names, p.on("force"))?
+}
+
+priv fn repos(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } fails { gw.Error } {
+    let format = gw.output.resolve(p.text("output"), p.on("json"))?
+    let cfg = gw.config.require()?
+    if cfg.repo_dirs.len() == 0 {
+        gw.console.error("No repo directories configured. Run: gw add-dir <path>")
+        return ""
+    }
+    let all = gw.discover.repos(cfg.repo_dirs)
+    if all.len() == 0 && format is .Table { gw.console.info("No repos found."); return "" }
+    let out: str = ""
+    match format {
+        .Json => out = gw.output.json(all),
+        .Lines => for r in all { out.push(gw.output.line(r)) },
+        .Name => for r in all { out.push("${r.name}\n") },
+        .Path => for r in all { out.push("${r.path}\n") },
+        .Tsv => {
+            let rows: Vec<Vec<str>> = [["NAME", "OWNER/REPO", "PATH"]]
+            for r in all { rows.push([r.name.clone(), r.display_name.clone(), r.path.clone()]) }
+            out = gw.output.tsv(rows)
+        },
+        .Table => {
+            let rows: Vec<Vec<str>> = []
+            for r in all { rows.push([r.name.clone(), r.display_name.clone(), gw.abbreviate(r.path)]) }
+            out = gw.output.table(["Name", "Owner/Repo", "Path"], rows, width)
+        },
+    }
+    out
+}
+
+priv fn rename(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let name = p.arg(0)
+    if name.len() == 0 {
+        let all = gw.state.load(gw.config.dirs()?.state)?
+        if all.len() == 0 { fail gw.Error { msg: "No workspaces" } }
+        let .Some(picked) = gw.picker.one("Select workspace to rename:", [w.name.clone() for w in all])? else { fail quit() }
+        name = picked
+    }
+    if p.text("to").len() == 0 { fail gw.Error { msg: "--to is required" } }
+    gw.ops.rename(name, p.text("to"))?
+}
+
+priv fn stats() needs { gw.App } {
+    let all = gw.stats.load()
+    if all.len() == 0 { std.sys.Stdio.eprintln("No stats yet — create a workspace to start tracking."); return }
+    let now = std.sys.Clock.wall()
+    let report = gw.stats.report(all, now.ns / 1_000_000_000, std.sys.Clock.zone_offset(now) ?? 0, gw.console.colored())
+    std.sys.Stdio.write_err_bytes(report) ?? ()
+}
+
+priv fn preset_add(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let cfg = gw.config.require()?
+    let name = p.arg(0)
+    if name.len() == 0 && std.sys.Stdio.is_tty(0) { name = gw.console.prompt("Preset name", "") }
+    if name.len() == 0 { fail gw.Error { msg: "preset name required" } }
+    let names: Vec<str> = trimmed(p.text("repos").split(","))
+    if p.text("repos").len() == 0 {
+        let known = unique_repos(cfg)
+        if known.len() == 0 { fail gw.Error { msg: "No repos found. Run: gw add-dir <path>" } }
+        let .Some(picked) = gw.picker.many("Select repos for preset:", [r.name.clone() for r in known])? else { fail quit() }
+        names = picked
+    }
+    cfg.presets.retain({ x => x.name != name })
+    cfg.presets.push(gw.models.Preset { name: name.clone(), repos: names.clone() })
+    gw.config.save(cfg)?
+    gw.console.success("Preset $name saved: ${std.text.join(names, ", ")}")
+}
+
+@derive(std.Json)
+priv struct PresetBody { repos: Vec<str> }
+
+@derive(std.Json)
+priv struct PresetDoc { name: str, repos: Vec<str> }
+
+priv fn preset_list(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } fails { gw.Error } {
+    let cfg = gw.config.require()?
+    let all = cfg.presets.clone()
+    all.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    if p.on("json") {
+        let out: Map<str, PresetBody> = Map.new()
+        for x in all { out.insert(x.name.clone(), PresetBody { repos: x.repos.clone() }) }
+        return gw.output.json(out)
+    }
+    if all.len() == 0 { gw.console.info("No presets configured"); return "" }
+    let rows: Vec<Vec<str>> = []
+    for x in all { rows.push([x.name.clone(), "${x.repos.len()}"]) }
+    gw.output.table(["Preset", "Repos"], rows, width)
+}
+
+priv fn preset_show(p: gw.cli.Parsed) -> str needs { gw.App } fails { gw.Error } {
+    let .Some(names) = gw.config.preset(gw.config.require()?, p.arg(0)) else { fail gw.Error { msg: "Preset ${p.arg(0)} not found" } }
+    if p.on("json") { return gw.output.json(PresetDoc { name: p.arg(0), repos: names.clone() }) }
+    let rows: Vec<Vec<str>> = []
+    for n in names { rows.push([n.clone()]) }
+    std.sys.Stdio.write_err_bytes("Preset:  ${p.arg(0)}\nRepos:   ${names.len()}\n\n${gw.output.table(["Repo"], rows, 0)}") ?? ()
+    ""
+}
+
+priv fn preset_remove(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let cfg = gw.config.require()?
+    if cfg.presets.len() == 0 { fail gw.Error { msg: "No presets to remove" } }
+    let name = p.arg(0)
+    if name.len() == 0 {
+        let .Some(picked) = gw.picker.one("Select preset to remove:", [x.name.clone() for x in cfg.presets])? else { fail quit() }
+        name = picked
+    }
+    if gw.config.preset(cfg, name) is .None { fail gw.Error { msg: "Preset $name not found" } }
+    cfg.presets.retain({ x => x.name != name })
+    gw.config.save(cfg)?
+    gw.console.success("Preset $name removed")
+}
+
+priv fn add_dir(p: gw.cli.Parsed) needs { gw.App } fails { gw.Error } {
+    let cfg = gw.config.require()?
+    let dir = gw.workspace.absolute(p.arg(0))?
+    if cfg.repo_dirs.contains(dir) { gw.console.info("Directory already configured: $dir"); return }
+    cfg.repo_dirs.push(dir.clone())
+    gw.config.save(cfg)?
+    gw.console.success("Added repo dir: $dir (${gw.discover.repos([dir.clone()]).len()} repos found)")
+}
+
+priv fn remove_dir(p: gw.cli.Parsed) needs { gw.App, std.sys.Tty } fails { gw.Error } {
+    let cfg = gw.config.require()?
+    if cfg.repo_dirs.len() == 0 { fail gw.Error { msg: "No repo directories configured" } }
+    let dir: str = if p.args.len() > 0 { gw.workspace.absolute(p.arg(0))? } else {
+        let .Some(picked) = gw.picker.one("Select directory to remove:", cfg.repo_dirs)? else { fail quit() }
+        picked
+    }
+    if !cfg.repo_dirs.contains(dir) { fail gw.Error { msg: "Directory not configured: $dir" } }
+    cfg.repo_dirs.retain({ d => d != dir })
+    gw.config.save(cfg)?
+    gw.console.success("Removed repo dir: $dir")
+}
+
+priv fn plugin_search(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } {
+    let found = gw.plugin.search(p.arg(0))
+    if p.on("json") { return gw.output.json(found) }
+    if found.len() == 0 { gw.console.info("No plugins match ${std.text.fmt_quoted(p.arg(0))}"); return "" }
+    let rows: Vec<Vec<str>> = []
+    for k in found { rows.push([k.name.clone(), k.repo.clone(), k.description.clone()]) }
+    gw.output.table(["Name", "Repo", "Description"], rows, width)
+}
+
+priv fn plugin_list(p: gw.cli.Parsed, width: u64) -> str needs { gw.App } {
+    let all = gw.plugin.list()
+    if p.on("json") { return gw.output.json(all) }
+    if all.len() == 0 {
+        gw.console.info("No plugins installed")
+        std.sys.Stdio.eprintln("  Install one with: gw plugin install <owner/repo>")
+        return ""
+    }
+    let rows: Vec<Vec<str>> = []
+    for x in all { rows.push([x.name.clone(), x.path.clone()]) }
+    gw.output.table(["Plugin", "Path"], rows, width)
+}
+
+priv fn report() -> str needs { gw.App } {
+    let kernel = (gw.git.Git.tool("uname", "/", ["-sm"]) ?? "unknown").trim()
+    let out: str = "## Environment\n\n- **gw version:** ${gw.VERSION}\n- **OS/Arch:** $kernel\n"
+    if gw.User.var("SHELL").len() > 0 { out.push("- **Shell:** ${gw.User.var("SHELL")}\n") }
+    if (try gw.git.Git.run("/", ["--version"])) is .Ok(v) { out.push("- **Git:** $v\n") }
+    out.push("\n## Workspaces\n\n")
+    let loaded: Result<Vec<gw.models.Workspace>, gw.Error> = try { gw.state.load(gw.config.dirs()?.state)? }
+    match loaded {
+        .Err(e) => out.push("Error loading state: ${e.msg}\n"),
+        .Ok(all) => {
+            if all.len() == 0 { out.push("No workspaces configured.\n") } else { out.push("${all.len()} workspace(s)\n\n") }
+            for w in all { out.push("- **${w.name}** (branch: `${w.branch}`, repos: ${w.repos.len()})\n") }
+            out.push("\n## Doctor\n\n")
+            if (try gw.config.dirs()) is .Ok(dirs) {
+                let issues = gw.workspace.diagnose(all, dirs)
+                if issues.len() == 0 { out.push("All workspaces healthy.\n") }
+                for i in issues { out.push("- **${i.workspace}**${if i.repo is .Some(r) { " (repo: $r)" } else { "" }}: ${i.issue}\n") }
+            }
+        },
+    }
+    out.push("\n## Recent Logs\n\n```\n")
+    match try std.sys.Fs.read(std.path.join(gw.grove_dir(), "grove.log")) {
+        .Err(_) => out.push("(no log file found)\n"),
+        .Ok(bytes) => {
+            let lines = std.text.from_utf8_lossy(bytes.view_of()).lines()
+            for i in (if lines.len() > 50 { lines.len() - 50 } else { 0 })..lines.len() { out.push("${lines[i]}\n") }
+        },
+    }
+    out.push("```\n\n## Description\n\n<!-- Describe what happened and what you expected -->\n")
+    out
+}
+
+priv fn bug_report(p: gw.cli.Parsed) -> str needs { gw.App } {
+    let text = report()
+    if p.on("print") || !std.sys.Stdio.is_tty(0) { return "$text\n" }
+    let url: str = "https://github.com/nicksenap/grove/issues/new?title=Bug%3A+&body="
+    std.url.encode_form(mut url, text)
+    gw.console.info("Collected diagnostics. Opening GitHub issue in browser...")
+    gw.console.info("Review the issue before submitting — it contains log output.")
+    let opener = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    if gw.git.Git.tool(opener, "/", [url]) is .None { "\n$text\n" } else { "" }
+}
+
+/// The lines Cobra's completion scripts expect: candidates, then a directive.
+pub fn complete(cmds: Vec<gw.cli.Command>, typed: Vec<str>) -> str needs { gw.App } {
+    let words: Vec<str> = []
+    // 4 tells the shell not to offer file names.
+    let directive = "4"
+    match gw.cli.complete(cmds, typed) {
+        .Words(w) => words = w.clone(),
+        .Value { path, flag, args } => match values(path, flag, args) {
+            .Some(v) => words = v.clone(),
+            .None => directive = "0",
+        },
+    }
+    let out: str = ""
+    for w in words { out.push("$w\n") }
+    "$out:$directive\n"
+}
+
+priv fn values(path: str, flag: str, args: Vec<str>) -> Option<Vec<str>> needs { gw.App } {
+    let target: str = if args.len() > 0 { args[0].clone() } else { "" }
+    let cfg: gw.models.Config = match try gw.config.load() { .Ok(.Some(c)) => c.clone(), _ => gw.models.Config {} }
+    if flag == "preset" { return .Some([x.name.clone() for x in cfg.presets]) }
+    if flag == "repos" && path == "create" { return .Some([r.name.clone() for r in unique_repos(cfg)]) }
+    if flag == "repos" && (path == "add-repo" || path == "remove-repo") {
+        let .Ok(w) = try gw.workspace.select(target) else { return .Some([]) }
+        let have: Vec<str> = [r.repo_name.clone() for r in w.repos]
+        if path == "remove-repo" { return .Some(have) }
+        let free: Vec<str> = []
+        for r in unique_repos(cfg) { if !have.contains(r.name) { free.push(r.name.clone()) } }
+        return .Some(free)
+    }
+    if flag.len() > 0 { return .None }
+    match path {
+        "ws show" | "ws delete" | "delete" | "go" | "status" | "add-repo" | "remove-repo" | "rename" | "sync" | "reset" => {
+            let all: Vec<gw.models.Workspace> = try { gw.state.load(gw.config.dirs()?.state)? } catch { gw.Error { .. } => [] }
+            .Some([w.name.clone() for w in all])
+        },
+        _ => .None,
+    }
+}

@@ -1,0 +1,123 @@
+namespace gw
+
+priv fn parsed(argv: Vec<str>) -> gw.cli.Parsed fails { gw.cli.Usage } {
+    match gw.cli.parse(commands(), argv)? { .Run(p) => p, _ => fail gw.cli.Usage { msg: "did not run" } }
+}
+
+priv fn mistake(argv: Vec<str>) -> str {
+    try { let _ = gw.cli.parse(commands(), argv)?; "" } catch { gw.cli.Usage { msg } => msg }
+}
+
+test "flags may follow operands, join, and take values either way" {
+    assert parsed(["status", "feat", "-o", "tsv"])?.text("output") == "tsv"
+    assert parsed(["status", "-otsv", "feat"])?.arg(0) == "feat"
+    assert parsed(["-n", "ws", "list", "-sj"])?.on("json")
+    assert !parsed(["list", "-js=false"])?.on("status")
+    assert parsed(["status", "--", "-x"])?.arg(0) == "-x"
+}
+
+test "usage mistakes read as Cobra's do" {
+    assert mistake(["status", "-z"]) == "unknown shorthand flag: 'z' in -z"
+    assert mistake(["status", "a", "b"]) == "accepts at most 1 arg(s), received 2"
+    assert mistake(["docto"]) == "unknown command \"docto\" for \"gw\"\n\nDid you mean this?\n\tdoctor\n"
+}
+
+test "a config survives being written and read back" {
+    let text = "repos_dir = \"/r\"\nstate_dir = \"/s\"\n[presets.b]\nrepos = [\"x\"]\n[hooks]\npost_create = \"a \\\"b\\\" \\\\ é\"\n[hooks.pre_delete]\ncommand = \"c\"\nstream = true\n"
+    let cfg = gw.config.parse(text)?
+    assert gw.config.parse(gw.config.render(cfg))? == cfg
+    assert gw.config.render(cfg).contains("  pre_delete = {command = \"c\", stream = true}\n")
+}
+
+test "a wrong type in the config is an error, not a default" {
+    let e = match try gw.config.parse("repo_dirs = 3\n") { .Err(e) => e.msg.clone(), .Ok(_) => "" }
+    assert e == "parsing config: repo_dirs must be a list of strings"
+}
+
+test "an old repos_dir is migrated on disk and defaults are not" {
+    provide { std.sys.MemFs, User.Of("/h", [], false) } {
+        std.sys.Fs.make_dir_all("/h/.grove")?
+        std.sys.write_text("/h/.grove/config.toml", "repos_dir = \"/r\"\n")?
+        let .Some(cfg) = gw.config.load()? else { assert false; return }
+        assert cfg.repo_dirs == ["/r"]
+        assert cfg.workspace_dir == "/h/.grove/workspaces"
+        assert std.sys.Fs.read_text("/h/.grove/config.toml")? == "repo_dirs = [\"/r\"]\nworkspace_dir = \"\"\nrepos_dir = \"\"\n"
+    }
+}
+
+test "a relative state_dir is refused" {
+    provide { std.sys.MemFs, User.Of("/h", [], false) } {
+        std.sys.Fs.make_dir_all("/h/.grove")?
+        std.sys.write_text("/h/.grove/config.toml", "state_dir = \"x\"\n")?
+        assert (try gw.config.load()) is .Err(_)
+    }
+}
+
+test "corrupt state is an error, never an empty list" {
+    assert (try gw.state.decode("[{", "s")) is .Err(_)
+    assert gw.state.decode(" \n", "s")?.len() == 0
+    assert gw.state.decode("[{\"name\":\"a\",\"repos\":null,\"later\":1}]", "s")?[0].repos.len() == 0
+}
+
+test "credentials in URLs are masked" {
+    assert gw.git.redact("clone https://u:tok@h/x ssh://git@h/y https://h/a@b") == "clone https://***@h/x ssh://***@h/y https://h/a@b"
+}
+
+test "tables use natural widths, and shrink to fit" {
+    assert gw.output.table(["A", "Long"], [["x", "y"]], 0) == "A     LONG\nx     y\n"
+    let out = gw.output.table(["Name", "Path"], [["abcdefghijkl", "/a/very/long/path/here"]], 20)
+    for line in out.lines() { assert gw.output.cells(line) <= 20 }
+    assert out.contains("…")
+}
+
+test "tsv quotes only what needs it" {
+    assert gw.output.tsv([["a", "b\tc", "d\"e", " f", ""]]) == "a\t\"b\tc\"\t\"d\"\"e\"\t\" f\"\t\n"
+}
+
+/// Git for one repo with two changes, three commits ahead of `stage`.
+priv layer FakeGit: gw.git.Git {
+    fn run(dir: str, args: Vec<str>) -> str fails { gw.git.Failed } {
+        if dir == "/broken" { fail gw.git.Failed { cmd: std.text.join(args, " "), output: "" } }
+        match args[0] {
+            "status" => "M a\n?? b",
+            "branch" => "",
+            "rev-list" => if args[3] == "origin/stage...HEAD" { "1\t3" } else { "0\t0" },
+            _ => fail gw.git.Failed { cmd: args[0].clone(), output: "no" },
+        }
+    }
+    fn tool(_program: str, _dir: str, _args: Vec<str>) -> Option<str> { .None }
+}
+
+test "repo status counts changes against the repo's own base branch" {
+    provide { std.sys.MemFs, FakeGit } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.write_text("/src/.grove.toml", "base_branch = \"stage\"\n")?
+        let s = gw.workspace.repo_status(gw.models.RepoWorktree { repo_name: "r", source_repo: "/src", worktree_path: "/w", branch: "b" }, false)
+        assert s.branch == "(detached)"
+        assert s.changed == 2
+        assert s.ahead == "3" && s.behind == "1"
+        let bad = gw.workspace.repo_status(gw.models.RepoWorktree { repo_name: "r", source_repo: "/src", worktree_path: "/broken", branch: "b" }, false)
+        assert bad.status == "error: git status --short: "
+        assert bad.branch == "b" && bad.ahead == "-"
+    }
+}
+
+test "doctor tells missing workspaces, stale repos and leftover trash apart" {
+    provide { std.sys.MemFs } {
+        for d in ["/w/a", "/w/.trash/b-1", "/w/.trash/z-1", "/s"] { std.sys.Fs.make_dir_all(d)? }
+        let r = gw.models.RepoWorktree { repo_name: "r", source_repo: "/s", worktree_path: "/w/a/r", branch: "b" }
+        let all: Vec<gw.models.Workspace> = [
+            gw.models.Workspace { name: "a", path: "/w/a", repos: [r] },
+            gw.models.Workspace { name: "b", path: "/w/b", repos: [] },
+            gw.models.Workspace { name: "c", path: "/w/c", repos: [] },
+        ]
+        let found: Vec<str> = ["${i.workspace}: ${i.issue}" for i in gw.workspace.diagnose(all, gw.config.Dirs { workspaces: "/w", state: "/g" })]
+        assert found == [
+            "a: worktree directory missing",
+            "b: workspace directory missing; bytes remain in leftover trash",
+            "c: workspace directory missing",
+            "b-1: leftover trash still belongs to a workspace",
+            "z-1: leftover trash",
+        ]
+    }
+}

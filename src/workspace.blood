@@ -1,0 +1,168 @@
+/// Workspace queries: lookup, git status and health checks.
+namespace gw.workspace
+
+/// Where deleted workspaces wait to be unlinked, beside the workspaces.
+pub const TRASH: str = ".trash"
+
+/// The current directory, by the name the shell uses for it when that is still right.
+pub fn cwd() -> str needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    let real = try { std.sys.Fs.resolve(".")? } catch { e => fail gw.Error { msg: "cannot determine working directory: ${std.text.lower(e.kind.message())}" } }
+    let shell = gw.User.var("PWD")
+    if shell.starts_with("/") && gw.state.resolved(shell) == real { shell } else { real }
+}
+
+pub fn absolute(path: str) -> str needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(cwd()?, path) })
+}
+
+/// The named workspace, or with an empty name the one holding the current directory.
+pub fn select(name: str) -> gw.models.Workspace needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    let all = gw.state.load(gw.config.dirs()?.state)?
+    if name.len() > 0 {
+        let .Some(w) = gw.state.find(all, name) else { fail gw.Error { msg: "workspace $name not found" } }
+        return w
+    }
+    let .Some(w) = gw.state.containing(all, cwd()?) else {
+        fail gw.Error { msg: "not inside a workspace. Provide a workspace name or cd into one" }
+    }
+    w
+}
+
+/// One repo's git status. `status` keeps git's own text; `changed` counts its entries.
+@derive(std.Json, Eq)
+pub struct RepoStatus {
+    pub repo: str
+    pub branch: str
+    pub status: str = ""
+    pub changed: u64 = 0
+    pub ahead: str = "-"
+    pub behind: str = "-"
+    @std.Json(omit_empty: true)
+    pub pr: Option<gw.git.PullRequest> = .None
+}
+
+pub fn repo_status(r: gw.models.RepoWorktree, with_pr: bool) -> RepoStatus needs { gw.git.Git, std.sys.Fs } {
+    let out = RepoStatus { repo: r.repo_name.clone(), branch: r.branch.clone() }
+    if (try gw.git.current_branch(r.worktree_path)) is .Ok(b) { out.branch = if b.len() == 0 { "(detached)" } else { b.clone() } }
+    if with_pr { out.pr = gw.git.pull_request(r.worktree_path) }
+    match try gw.git.status(r.worktree_path) {
+        .Err(e) => {
+            out.status = "error: ${e.message()}"
+            return out
+        },
+        .Ok(text) => if text.len() == 0 { out.status = "clean" } else {
+            out.changed = std.text.count(text, "\n") + 1
+            out.status = text.clone()
+        },
+    }
+    let upstream = gw.git.base_branch(r.source_repo) ?? "origin/main"
+    if gw.git.drift(r.worktree_path, upstream) is .Some(d) {
+        out.ahead = "${d.ahead}"
+        out.behind = "${d.behind}"
+    }
+    out
+}
+
+pub fn status(w: gw.models.Workspace, with_pr: bool) -> Vec<RepoStatus> needs { gw.git.Git, std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map(w.repos.view_of(), { r => repo_status(r, with_pr) })
+}
+
+/// One line of `gw list --status`.
+@derive(std.Json, Eq)
+pub struct Summary { pub name: str, pub branch: str, pub repos: u64, pub status: str, pub path: str }
+
+pub fn summary(w: gw.models.Workspace) -> Summary needs { gw.git.Git } {
+    let clean: u64 = 0
+    let dirty: u64 = 0
+    let broken: u64 = 0
+    for r in w.repos {
+        match try gw.git.status(r.worktree_path) {
+            .Ok(s) => if s.len() == 0 { clean += 1 } else { dirty += 1 },
+            .Err(_) => broken += 1,
+        }
+    }
+    let parts: Vec<str> = []
+    if clean > 0 { parts.push("$clean clean") }
+    if dirty > 0 { parts.push("$dirty modified") }
+    if broken > 0 { parts.push("$broken error") }
+    Summary {
+        name: w.name.clone(), branch: w.branch.clone(), repos: w.repos.len(), path: w.path.clone(),
+        status: if parts.len() == 0 { "empty" } else { std.text.join(parts, ", ") },
+    }
+}
+
+pub fn summaries(all: Vec<gw.models.Workspace>) -> Vec<Summary> needs { gw.git.Git, std.tasks.Tasks } {
+    std.tasks.par_map(all.view_of(), { w => summary(w) })
+}
+
+pub fn base(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+pub fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+
+pub fn sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return [] }
+    let names: Vec<str> = [e.name.clone() for e in entries]
+    names.sort()
+    names
+}
+
+/// The `.trash` directories that deleted workspaces of `all` can be waiting in.
+pub fn trash_roots(all: Vec<gw.models.Workspace>, dirs: gw.config.Dirs) -> Vec<str> {
+    let out: Vec<str> = []
+    let parents: Vec<str> = [parent(w.path) for w in all]
+    parents.push(dirs.workspaces.clone())
+    parents.push(std.path.join(dirs.state, "workspaces"))
+    for p in parents {
+        let root = std.path.join(p, TRASH)
+        if p.len() > 0 && !out.contains(root) { out.push(root) }
+    }
+    out
+}
+
+/// Whether `path` is known to be gone, as opposed to unreadable.
+pub fn missing(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) { .Ok(there) => !there, .Err(_) => false }
+}
+
+pub fn issue(workspace: str, repo: Option<str>, what: str, action: str) -> gw.models.DoctorIssue {
+    gw.models.DoctorIssue { workspace: workspace.clone(), repo: repo.clone(), issue: what.clone(), suggested_action: action.clone() }
+}
+
+/// Everything wrong with the recorded workspaces, changing nothing.
+pub fn diagnose(all: Vec<gw.models.Workspace>, dirs: gw.config.Dirs) -> Vec<gw.models.DoctorIssue> needs { std.sys.Fs } {
+    let out: Vec<gw.models.DoctorIssue> = []
+    let stale = "remove stale repo entry"
+    for w in all {
+        if !(std.sys.Fs.exists(w.path) ?? false) {
+            let prefix = "${base(w.path)}-"
+            let kept = false
+            for root in trash_roots([w.clone()], dirs) {
+                for n in sorted_names(root) { if n.starts_with(prefix) { kept = true } }
+            }
+            out.push(if kept {
+                issue(w.name, .None, "workspace directory missing; bytes remain in leftover trash", "restore quarantined workspace or retry delete")
+            } else {
+                issue(w.name, .None, "workspace directory missing", "remove stale record, prune git worktrees, delete workspace branch")
+            })
+            continue
+        }
+        for r in w.repos {
+            if missing(r.source_repo) {
+                out.push(issue(w.name, .Some(r.repo_name.clone()), "source repo missing", stale))
+            } else if missing(r.worktree_path) {
+                out.push(issue(w.name, .Some(r.repo_name.clone()), "worktree directory missing", stale))
+            }
+        }
+    }
+    for root in trash_roots(all, dirs) {
+        for n in sorted_names(root) {
+            let owned = false
+            for w in all { if n.starts_with("${base(w.path)}-") { owned = true } }
+            out.push(if owned {
+                issue(n, .None, "leftover trash still belongs to a workspace", "restore quarantined workspace or retry delete")
+            } else {
+                issue(n, .None, "leftover trash", "remove quarantined workspace bytes")
+            })
+        }
+    }
+    out
+}

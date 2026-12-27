@@ -1,0 +1,252 @@
+/// Interactive menus on the terminal, drawn on stderr so stdout stays free for results.
+namespace gw.picker
+
+@derive(Eq)
+pub enum Key { Text(str), Space, Up, Down, Left, Right, Enter, Esc, Tab, Backspace, Interrupt, PageUp, PageDown, Home, End, Unknown }
+
+/// One page of a menu. Checks on multi-select pages are shared by their text.
+pub struct Tab { pub title: str, pub choices: Vec<str>, pub multi: bool = false }
+
+/// One page's list, filter and cursor.
+pub struct List {
+    choices: Vec<str>
+    multi: bool
+    /// Indices of the choices that match the filter.
+    shown: Vec<u64>
+    cursor: u64 = 0
+    top: u64 = 0
+    height: u64 = 20
+    filter: str = ""
+    searching: bool = false
+}
+
+/// A whole menu.
+pub struct Menu {
+    question: str
+    titles: Vec<str>
+    lists: Vec<List>
+    active: u64 = 0
+    /// Shows the tab bar, even for a single page.
+    tabbed: bool
+    checked: Set<str>
+}
+
+@derive(Eq)
+pub enum Next { Stay, Cancel, Done(Vec<str>) }
+
+pub fn Menu.new(question: str, tabs: Vec<Tab>, tabbed: bool) -> Menu {
+    let lists: Vec<List> = []
+    for t in tabs { lists.push(List { choices: t.choices.clone(), multi: t.multi, shown: [i for i in 0..t.choices.len()] }) }
+    Menu { question: question.clone(), titles: [t.title.clone() for t in tabs], lists, tabbed, checked: Set.new() }
+}
+
+pub fn Menu.tab(m: Menu) -> u64 { m.active }
+
+/// Fits every page to a terminal `rows` high.
+pub fn Menu.resize(mut m: Menu, rows: u64) {
+    let bar: u64 = if m.tabbed { 2 } else { 0 }
+    for l in mut m.lists {
+        let used = 6 + bar + (if l.filter.len() > 0 || l.searching { 1 } else { 0 })
+        l.height = if rows > used + 5 { rows - used } else { 5 }
+    }
+}
+
+priv fn List.scroll(mut l: List) {
+    if l.cursor < l.top { l.top = l.cursor }
+    if l.cursor >= l.top + l.height { l.top = l.cursor + 1 - l.height }
+}
+
+priv fn List.refilter(mut l: List, filter: str) {
+    l.filter = filter.clone()
+    let low = std.text.lower(filter)
+    l.shown = []
+    for i in 0..l.choices.len() { if std.text.lower(l.choices[i]).contains(low) { l.shown.push(i) } }
+    if l.cursor >= l.shown.len() { l.cursor = if l.shown.len() > 0 { l.shown.len() - 1 } else { 0 } }
+    l.top = 0
+    l.scroll()
+}
+
+priv fn List.rub_out(mut l: List) {
+    if l.filter.len() > 0 { l.refilter(l.filter[0..l.filter.floor_char_boundary(l.filter.len() - 1)].clone()) }
+}
+
+/// Applies a key to an open search box, saying whether it used it.
+priv fn List.search_key(mut l: List, k: Key) -> bool {
+    match k {
+        .Text(s) => l.refilter("${l.filter}$s"),
+        .Space => l.refilter("${l.filter} "),
+        .Backspace => if l.filter.len() == 0 { l.searching = false } else { l.rub_out() },
+        .Esc => { l.searching = false; l.refilter("") },
+        .Enter => {
+            l.searching = false
+            // One choice to make: Enter takes the match. Several: it keeps the filter for checking.
+            return l.multi || l.shown.len() == 0
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn Menu.press(mut m: Menu, k: Key) -> Next {
+    let i = m.active
+    let n = m.lists.len()
+    let typing = m.lists[i].searching
+    let key: str = if k is .Text(s) { s.clone() } else { "" }
+    if m.tabbed && (k is .Left || (!typing && key == "h")) { m.active = (i + n - 1) % n; return .Stay }
+    if m.tabbed && (k is .Right || (!typing && key == "l")) { m.active = (i + 1) % n; return .Stay }
+    if typing && m.lists[i].search_key(k) { return .Stay }
+    let last = if m.lists[i].shown.len() > 0 { m.lists[i].shown.len() - 1 } else { 0 }
+    let at = m.lists[i].cursor
+    let page = m.lists[i].height
+    if k is .Interrupt { return .Cancel }
+    if k is .Enter {
+        let picked = m.picked()
+        if picked.len() == 0 && m.tabbed { return .Stay }
+        return .Done(picked)
+    }
+    if k is .Esc {
+        // Esc drops a filter first; without one it cancels.
+        if m.lists[i].filter.len() == 0 { return .Cancel }
+        m.lists[i].refilter("")
+        return .Stay
+    }
+    if key == "/" { m.lists[i].searching = true; return .Stay }
+    if k is .Backspace { m.lists[i].rub_out(); return .Stay }
+    if k is .Tab | .Space {
+        if m.lists[i].multi && m.lists[i].shown.len() > 0 {
+            let c = m.lists[i].choices[m.lists[i].shown[at]].clone()
+            if !m.checked.remove(c) { m.checked.insert(c) }
+        }
+        return .Stay
+    }
+    m.lists[i].cursor = if k is .Up || key == "k" { if at > 0 { at - 1 } else { 0 } }
+        else if k is .Down || key == "j" { std.num.min(at + 1, last) }
+        else if k is .PageUp { if at > page { at - page } else { 0 } }
+        else if k is .PageDown { std.num.min(at + page, last) }
+        else if k is .Home { 0 }
+        else if k is .End { last }
+        else { at }
+    m.lists[i].scroll()
+    .Stay
+}
+
+/// What Enter takes: every check, this page's first, or the row under the cursor.
+priv fn Menu.picked(m: Menu) -> Vec<str> {
+    let here = m.lists[m.active].clone()
+    if here.multi && m.checked.len() > 0 {
+        let out: Vec<str> = []
+        for c in here.choices { if m.checked.contains(c) && !out.contains(c) { out.push(c.clone()) } }
+        for l in m.lists { if l.multi { for c in l.choices { if m.checked.contains(c) && !out.contains(c) { out.push(c.clone()) } } } }
+        return out
+    }
+    // A plain multi-select needs a check, so a stray Enter does not act on the first row.
+    if here.shown.len() == 0 || (here.multi && !m.tabbed) { return [] }
+    [here.choices[here.shown[here.cursor]].clone()]
+}
+
+pub fn Menu.view(m: Menu) -> str {
+    let l = m.lists[m.active].clone()
+    let help: str = if l.searching {
+        if l.multi { "type to search · ↑/↓ navigate · tab select · enter keep filter · esc clear" } else { "type to search · ↑/↓ navigate · enter confirm · esc clear" }
+    } else if l.multi { "↑/↓ navigate · tab select · / search · enter confirm" } else { "↑/↓ navigate · / search · enter confirm" }
+    let out: str = "\n${m.question}\n  ${if m.tabbed && !l.searching { "←/→ switch tab · " } else { "" }}$help\n\n"
+    if m.tabbed {
+        out.push(" ")
+        for i in 0..m.titles.len() { out.push(if i == m.active { " [${m.titles[i]}]" } else { "  ${m.titles[i]} " }) }
+        out.push("\n\n")
+    }
+    if l.searching { out.push("  /${l.filter}█\n\n") } else if l.filter.len() > 0 { out.push("  filter: ${l.filter}\n\n") }
+    if l.multi && m.checked.len() > 0 { out.push("  ${m.checked.len()} selected\n\n") }
+    if l.shown.len() == 0 { out.push("  (no matches)\n"); return out }
+    let end = std.num.min(l.top + l.height, l.shown.len())
+    if l.top > 0 { out.push("  ↑ ${l.top} more\n") }
+    for i in l.top..end {
+        let c = l.choices[l.shown[i]].clone()
+        out.push(if i == l.cursor { "❯ " } else { "  " })
+        if l.multi { out.push(if m.checked.contains(c) { "[✓] " } else { "[ ] " }) }
+        out.push("$c\n")
+    }
+    if end < l.shown.len() { out.push("  ↓ ${l.shown.len() - end} more\n") }
+    out
+}
+
+/// The key a burst of terminal input stands for.
+pub fn decode(b: [u8]) -> Key {
+    if b.len() == 1 {
+        return match b[0] {
+            3 => .Interrupt,
+            10 | 13 => .Enter,
+            27 => .Esc,
+            8 | 127 => .Backspace,
+            9 => .Tab,
+            32 => .Space,
+            c => if c > 32 && c < 127 { .Text(std.text.from_scalar(c.to_u32())) } else { .Unknown },
+        }
+    }
+    if b.len() < 3 || b[0] != 27 || (b[1] != '[' && b[1] != 'O') { return .Unknown }
+    match b[2] {
+        'A' => .Up, 'B' => .Down, 'C' => .Right, 'D' => .Left, 'H' => .Home, 'F' => .End,
+        '1' => .Home, '4' => .End, '5' => .PageUp, '6' => .PageDown,
+        _ => .Unknown,
+    }
+}
+
+/// The outcome of a menu: `.None` when the user backs out.
+pub struct Choice { pub tab: u64, pub picked: Vec<str> }
+
+priv fn draw(m: Menu) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes("\u{1b}[H\u{1b}[2J${m.view().replace("\n", "\r\n")}") ?? () }
+
+priv fn show(question: str, tabs: Vec<Tab>, tabbed: bool) -> Option<Choice> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { gw.Error } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        fail gw.Error { msg: "interactive selection requires a terminal. Provide explicit flags instead" }
+    }
+    if tabs.len() == 0 { fail gw.Error { msg: "no choices available" } }
+    let menu = Menu.new(question, tabs, tabbed)
+    let input = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move input) }
+    let mode = try { std.sys.Tty.raw_mode(input)? } catch { e => fail gw.Error { msg: "failed to set raw mode: $e" } }
+    defer std.sys.Tty.restore(input, mode) ?? ()
+    std.sys.Stdio.write_err_bytes("\u{1b}[?1049h\u{1b}[?25l") ?? ()
+    defer std.sys.Stdio.write_err_bytes("\u{1b}[?25h\u{1b}[?1049l") ?? ()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if (try std.sys.Tty.winsize(input)) is .Ok(size) && size.rows > 0 { menu.resize(size.rows.to_u64()) }
+        draw(menu)
+        buf.clear()
+        let n = std.sys.Fs.read_some(input, mut buf) ?? 0
+        if n == 0 { return .None }
+        let next = menu.press(decode(buf.view_of()))
+        if !(next is .Stay) { draw(menu) }
+        match next {
+            .Stay => continue,
+            .Cancel => return .None,
+            .Done(picked) => return .Some(Choice { tab: menu.tab(), picked: picked.clone() }),
+        }
+    }
+}
+
+pub fn tabs(question: str, pages: Vec<Tab>) -> Option<Choice> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { gw.Error } { show(question, pages, true)? }
+
+/// Picks one choice, without asking when there is only one.
+pub fn one(question: str, choices: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { gw.Error } {
+    if choices.len() == 0 { fail gw.Error { msg: "no choices available" } }
+    if choices.len() == 1 { return .Some(choices[0].clone()) }
+    let .Some(c) = show(question, [Tab { title: "", choices: choices.clone() }], false)? else { return .None }
+    if c.picked.len() == 0 { fail gw.Error { msg: "no items selected" } }
+    .Some(c.picked[0].clone())
+}
+
+pub const ALL: str = "(all)"
+
+/// Picks any number of choices, with an `(all)` row on top.
+pub fn many(question: str, choices: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { gw.Error } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        fail gw.Error { msg: "interactive selection requires a terminal. Provide explicit flags instead" }
+    }
+    if choices.len() == 0 { fail gw.Error { msg: "no choices available" } }
+    let rows: Vec<str> = [ALL]
+    for c in choices { rows.push(c.clone()) }
+    let .Some(c) = show(question, [Tab { title: "", choices: rows, multi: true }], false)? else { return .None }
+    if c.picked.len() == 0 { fail gw.Error { msg: "no items selected" } }
+    .Some(if c.picked.contains(ALL) { choices.clone() } else { c.picked.clone() })
+}

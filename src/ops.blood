@@ -1,0 +1,621 @@
+/// Operations that change workspaces. Each takes the state lock for its change, runs user hooks
+/// outside it (they may call gw), and undoes what it did when a step fails.
+namespace gw.ops
+
+/// Local wall-clock time as Grove records it.
+pub fn stamp() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let civil = std.time.local(now) ?? std.time.utc(now)
+    let text = std.time.format_civil(civil, "%Y-%m-%dT%H:%M:%S.%N")
+    text[0..text.len() - 3].clone()
+}
+
+priv fn joined(errors: Vec<str>) -> str { std.text.join(errors, "\n") }
+
+priv fn state_dir() -> str needs { std.sys.Fs, gw.User } fails { gw.Error } { gw.config.dirs()?.state }
+
+/// The recorded workspace `name`, read fresh.
+pub fn recorded(name: str) -> gw.models.Workspace needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    let .Some(w) = gw.state.find(gw.state.load(state_dir()?)?, name) else { fail gw.Error { msg: "workspace $name not found" } }
+    w
+}
+
+/// A repo to put in a workspace.
+pub struct Pick { pub name: str, pub path: str }
+
+pub struct Plan {
+    pub name: str
+    pub branch: str
+    pub repos: Vec<Pick>
+    /// Check out an existing remote branch where there is one.
+    pub track: bool = false
+    pub source: Option<gw.models.Source> = .None
+}
+
+priv struct Made { tree: gw.models.RepoWorktree, new_branch: bool }
+
+/// Asks the `resolve_branch` hook for the real branch name. Tracking uses the name as typed.
+pub fn resolve_branch(mut p: Plan) needs { gw.App } fails { gw.Error } {
+    if p.track { return }
+    let w = gw.models.Workspace { name: p.name.clone(), branch: p.branch.clone(), repos: [], source: p.source.clone() }
+    if gw.hooks.answer("resolve_branch", gw.hooks.Vars.of(w))? is .Some(b) {
+        try { gw.git.check_branch_name(b)? } catch { e => fail gw.Error { msg: "resolve_branch hook output: ${e.msg}" } }
+        p.branch = b.clone()
+    }
+}
+
+/// Creates the workspace `p` describes. Its branch must already be resolved.
+pub fn create(p: Plan) needs { gw.App } fails { gw.Error } {
+    let dirs = gw.config.dirs()?
+    let w = {
+        let held = gw.state.lock(dirs.state)?
+        defer std.sys.Fs.close_quiet(move held)
+        create_locked(p, dirs)?
+    }
+    if setups(w.repos).len() > 0 { gw.console.info("running setup hooks...") }
+    run_setups(w.repos)
+    gw.stats.record("workspace_created", w)
+    gw.log.info("workspace ${std.text.fmt_quoted(w.name)} created at ${w.path}")
+    gw.console.success("Workspace ${w.name} created at ${w.path}")
+    let cd = gw.User.var("GROVE_CD_FILE")
+    if cd.len() > 0 { std.sys.write_text(cd, w.path) ?? () }
+    gw.hooks.fire_or_warn("post_create", gw.hooks.Vars.of(w))?
+}
+
+priv fn create_locked(p: Plan, dirs: gw.config.Dirs) -> gw.models.Workspace needs { gw.App } fails { gw.Error } {
+    let all = gw.state.load(dirs.state)?
+    if gw.state.find(all, p.name) is .Some(_) { fail gw.Error { msg: "workspace ${p.name} already exists" } }
+    gw.log.info("creating workspace ${std.text.fmt_quoted(p.name)} (branch=${p.branch}, repos=[${std.text.join([r.name.clone() for r in p.repos], " ")}])")
+    let path = std.path.join(dirs.workspaces, p.name)
+    try { std.sys.Fs.make_dir_all(dirs.workspaces)? } catch { e => fail gw.Error { msg: "creating workspace parent: $e" } }
+    try { std.sys.Fs.create_dir(path)? } catch { e => fail gw.Error { msg: "creating workspace dir: ${gw.io_error("mkdir", e).msg}" } }
+    let w = gw.models.Workspace { name: p.name.clone(), path: path.clone(), branch: p.branch.clone(), created_at: stamp(), repos: [], source: p.source.clone() }
+    gw.console.info("fetching ${p.repos.len()} repos...")
+    let _ = std.tasks.par_map(p.repos.view_of(), { r =>
+        if (try gw.git.fetch(r.path)) is .Err(_) { gw.console.warning("  ${r.name}: fetch failed, using local state") }
+        true
+    })
+    let made: Vec<Made> = []
+    let broke: str = ""
+    for i in 0..p.repos.len() {
+        let r = p.repos[i].clone()
+        gw.console.info("[${i + 1}/${p.repos.len()}] ${r.name}")
+        match try provision(r, path, p.branch, p.track) {
+            .Ok(m) => made.push(m.clone()),
+            .Err(e) => { broke = "provisioning ${r.name}: ${e.msg}"; break },
+        }
+    }
+    if broke.len() == 0 {
+        for m in made { w.repos.push(m.tree.clone()) }
+        all.push(w.clone())
+        if (try gw.state.save(dirs.state, all)) is .Err(e) { broke = e.msg.clone() }
+    }
+    if broke.len() > 0 {
+        gw.log.error("workspace creation failed for ${std.text.fmt_quoted(p.name)} — rolling back")
+        let errors: Vec<str> = [broke]
+        roll_back(made, mut errors)
+        if (try std.sys.Fs.remove(path)) is .Err(e) && !(e.kind is .NotFound) { errors.push("removing empty workspace root $path: $e") }
+        fail gw.Error { msg: joined(errors) }
+    }
+    w
+}
+
+/// Removes what `made` holds, newest first, adding anything that will not go to `errors`.
+priv fn roll_back(made: Vec<Made>, mut errors: Vec<str>) needs { gw.git.Git, std.sys.Fs } {
+    for k in 0..made.len() {
+        let m = made[made.len() - 1 - k].clone()
+        if (try gw.git.worktree_remove(m.tree.source_repo, m.tree.worktree_path, true)) is .Err(e) {
+            errors.push("${m.tree.repo_name}: rolling back worktree: ${e.message()}")
+            continue
+        }
+        if m.new_branch { undo_branch(m.tree.source_repo, m.tree.branch, "${m.tree.repo_name}: ", mut errors) }
+    }
+}
+
+priv fn undo_branch(repo: str, branch: str, label: str, mut errors: Vec<str>) needs { gw.git.Git, std.sys.Fs } {
+    match gw.git.delete_branch(repo, branch, true) {
+        .Deleted => {},
+        .Kept(why) | .Failed(why) => errors.push("${label}rolling back branch: $why"),
+    }
+}
+
+/// Adds one repo's worktree at `root/name`, leaving nothing behind on failure.
+priv fn provision(r: Pick, root: str, branch: str, track: bool) -> Made needs { gw.App } fails { gw.Error } {
+    let path = std.path.join(root, r.name)
+    if (try gw.git.worktrees(r.path)) is .Ok(trees) {
+        for t in trees { if t.branch == branch { fail gw.Error { msg: "branch $branch already has a worktree in ${r.name}" } } }
+    }
+    let tree = gw.models.RepoWorktree { repo_name: r.name.clone(), source_repo: r.path.clone(), worktree_path: path.clone(), branch: branch.clone() }
+    let existed = gw.git.branch_exists(r.path, branch)
+    if track && !existed {
+        if gw.git.remote_branch_exists(r.path, branch) {
+            gw.log.info("tracking existing remote branch ${std.text.fmt_quoted(branch)} in ${r.name}")
+            if (try gw.git.worktree_track(r.path, path, branch)) is .Err(e) {
+                let errors: Vec<str> = ["adding tracking worktree: ${e.message()}"]
+                if gw.git.branch_exists(r.path, branch) { undo_branch(r.path, branch, "", mut errors) }
+                fail gw.Error { msg: joined(errors) }
+            }
+            return Made { tree, new_branch: true }
+        }
+        gw.console.warning("${r.name}: remote branch $branch not found — creating a new branch from base instead")
+    }
+    if !existed {
+        let base = gw.git.base_branch(r.path) ?? "HEAD"
+        gw.log.info("creating branch ${std.text.fmt_quoted(branch)} in ${r.name} from $base")
+        if (try gw.git.create_branch(r.path, branch, base)) is .Err(first) {
+            let local = std.text.strip_prefix(base, "origin/") ?? base.clone()
+            let ok = (try gw.git.create_branch(r.path, branch, local)) is .Ok(_) || (try gw.git.create_branch(r.path, branch, "HEAD")) is .Ok(_)
+            if !ok { fail gw.Error { msg: "creating branch: ${first.message()}" } }
+        }
+    }
+    if (try gw.git.worktree_add(r.path, path, branch)) is .Err(e) {
+        let errors: Vec<str> = ["adding worktree: ${e.message()}"]
+        if !existed { undo_branch(r.path, branch, "", mut errors) }
+        fail gw.Error { msg: joined(errors) }
+    }
+    Made { tree, new_branch: !existed }
+}
+
+priv struct Setup { repo: str, dir: str, commands: Vec<str> }
+
+priv fn repo_settings(repo: str) -> gw.models.RepoConfig needs { std.sys.Fs } {
+    match try gw.git.repo_config(repo) { .Ok(.Some(c)) => c.clone(), _ => gw.models.RepoConfig {} }
+}
+
+priv fn setups(repos: Vec<gw.models.RepoWorktree>) -> Vec<Setup> needs { std.sys.Fs } {
+    let out: Vec<Setup> = []
+    for r in repos {
+        let c = repo_settings(r.source_repo)
+        if c.setup.len() > 0 { out.push(Setup { repo: r.repo_name.clone(), dir: r.worktree_path.clone(), commands: c.setup.clone() }) }
+    }
+    out
+}
+
+priv fn run_setups(repos: Vec<gw.models.RepoWorktree>) needs { gw.App } {
+    let work = setups(repos)
+    let _ = std.tasks.par_map(work.view_of(), { s =>
+        for c in s.commands {
+            if gw.hooks.shell(s.dir, c, true) is .Some(e) { gw.console.warning("setup hook failed in ${s.repo}: $e") }
+        }
+        true
+    })
+}
+
+priv fn noun(n: u64) -> str { if n == 1 { "repo" } else { "repos" } }
+
+/// Adds repos to a workspace on its branch, skipping those it already has.
+pub fn add_repos(name: str, picks: Vec<Pick>) needs { gw.App } fails { gw.Error } {
+    let dir = state_dir()?
+    let added = {
+        let held = gw.state.lock(dir)?
+        defer std.sys.Fs.close_quiet(move held)
+        add_locked(dir, name, picks)?
+    }
+    if added.len() == 0 { return }
+    run_setups(added)
+    gw.log.info("added ${added.len()} repo(s) to workspace ${std.text.fmt_quoted(name)}")
+    gw.console.success("Added ${added.len()} repo(s) to $name")
+    gw.hooks.fire_or_warn("post_add_repo", gw.hooks.Vars.of(recorded(name)?))?
+}
+
+priv fn add_locked(dir: str, name: str, picks: Vec<Pick>) -> Vec<gw.models.RepoWorktree> needs { gw.App } fails { gw.Error } {
+    let w = recorded(name)?
+    let have: Vec<str> = [r.repo_name.clone() for r in w.repos]
+    let wanted: Vec<Pick> = []
+    for p in picks { if !have.contains(p.name) { wanted.push(p.clone()) } }
+    if wanted.len() == 0 {
+        gw.console.info("All repos already in workspace")
+        return []
+    }
+    gw.console.info("Adding ${wanted.len()} ${noun(wanted.len())} to $name. Please wait.")
+    let made: Vec<Made> = []
+    let broke: str = ""
+    for p in wanted {
+        gw.git.fetch(p.path) ?? ()
+        match try provision(p, w.path, w.branch, false) {
+            .Ok(m) => made.push(m.clone()),
+            .Err(e) => { broke = "adding ${p.name}: ${e.msg}"; break },
+        }
+    }
+    let added: Vec<gw.models.RepoWorktree> = [m.tree.clone() for m in made]
+    if broke.len() == 0 {
+        for t in added { w.repos.push(t.clone()) }
+        if (try gw.state.replace(dir, name, w)) is .Err(e) { broke = e.msg.clone() }
+    }
+    if broke.len() > 0 {
+        let errors: Vec<str> = [broke]
+        roll_back(made, mut errors)
+        fail gw.Error { msg: joined(errors) }
+    }
+    added
+}
+
+/// Why a worktree is not safe to remove, if it is not.
+priv fn unsafe_reason(r: gw.models.RepoWorktree) -> Option<str> needs { gw.git.Git, std.sys.Fs } {
+    let trees = match try gw.git.worktrees(r.source_repo) { .Ok(t) => t.clone(), .Err(e) => return .Some("reading worktree registration: ${e.message()}") }
+    let here = gw.state.resolved(r.worktree_path)
+    let known = false
+    for t in trees {
+        if gw.state.resolved(t.path) != here { continue }
+        known = true
+        if t.branch != r.branch { return .Some("unexpected branch ${std.text.fmt_quoted(t.branch)} at ${r.worktree_path} (expected ${std.text.fmt_quoted(r.branch)})") }
+        break
+    }
+    if !known { return .Some("worktree path is not registered: ${r.worktree_path}") }
+    match try gw.git.current_branch(r.worktree_path) {
+        .Err(e) => return .Some("reading current branch: ${e.message()}"),
+        .Ok(b) => if b != r.branch { return .Some("unexpected current branch ${std.text.fmt_quoted(b)} (expected ${std.text.fmt_quoted(r.branch)})") },
+    }
+    match try gw.git.status(r.worktree_path) {
+        .Err(e) => .Some("reading worktree status: ${e.message()}"),
+        .Ok(s) => if s.len() > 0 { .Some("dirty worktree; commit, stash, or use --force") } else { .None },
+    }
+}
+
+priv fn check_removable(repos: Vec<gw.models.RepoWorktree>, force: bool) needs { gw.git.Git, std.sys.Fs } fails { gw.Error } {
+    if force { return }
+    let errors: Vec<str> = []
+    for r in repos { if unsafe_reason(r) is .Some(why) { errors.push("${r.repo_name}: $why") } }
+    if errors.len() > 0 { fail gw.Error { msg: joined(errors) } }
+}
+
+priv fn run_teardowns(repos: Vec<gw.models.RepoWorktree>) needs { std.sys.Fs, std.sys.Process } {
+    for r in repos {
+        let c = repo_settings(r.source_repo)
+        if c.teardown.len() > 0 { let _ = gw.hooks.shell(r.worktree_path, c.teardown, false) }
+    }
+}
+
+priv fn drop_branch(r: gw.models.RepoWorktree, force: bool) needs { gw.App } {
+    let name = std.text.fmt_quoted(r.branch)
+    if r.preserve_branch ?? false {
+        gw.log.info("preserving pre-existing branch $name in ${r.repo_name}")
+        return
+    }
+    match gw.git.delete_branch(r.source_repo, r.branch, force) {
+        .Deleted => gw.log.info("deleted branch $name in ${r.repo_name}"),
+        .Kept(why) => gw.log.info("keeping branch $name in ${r.repo_name}: $why"),
+        .Failed(why) => {
+            gw.log.warn("failed to delete branch $name in ${r.repo_name}: $why")
+            gw.console.warning("${r.repo_name}: failed to delete branch ${r.branch}: $why")
+        },
+    }
+}
+
+/// Removes repos from a workspace, with their branches.
+pub fn remove_repos(name: str, names: Vec<str>, force: bool) needs { gw.App } fails { gw.Error } {
+    let chosen = chosen_repos(recorded(name)?, names)
+    check_removable(chosen, force)?
+    if chosen.len() == 0 { return }
+    gw.console.info("Removing ${chosen.len()} ${noun(chosen.len())} from $name. Please wait.")
+    run_teardowns(chosen)
+    let dir = state_dir()?
+    let removed: u64 = 0
+    let errors: Vec<str> = []
+    {
+        let held = gw.state.lock(dir)?
+        defer std.sys.Fs.close_quiet(move held)
+        // Another gw may have changed the workspace while teardown ran.
+        let w = recorded(name)?
+        let items = chosen_repos(w, names)
+        check_removable(items, force)?
+        for r in items {
+            if (try gw.git.worktree_remove(r.source_repo, r.worktree_path, force)) is .Err(e) {
+                errors.push("${r.repo_name}: removing worktree: ${e.message()}")
+                continue
+            }
+            drop_branch(r, force)
+            forget(mut w, r.repo_name)
+            removed += 1
+        }
+        if removed > 0 && (try gw.state.replace(dir, name, w)) is .Err(e) { errors.push("updating state: ${e.msg}") }
+    }
+    if errors.len() > 0 { fail gw.Error { msg: joined(errors) } }
+    gw.log.info("removed $removed repo(s) from workspace ${std.text.fmt_quoted(name)}")
+    gw.console.success("Removed $removed repo(s) from $name")
+}
+
+priv fn chosen_repos(w: gw.models.Workspace, names: Vec<str>) -> Vec<gw.models.RepoWorktree> {
+    let out: Vec<gw.models.RepoWorktree> = []
+    for n in names { for r in w.repos { if r.repo_name == n { out.push(r.clone()); break } } }
+    out
+}
+
+priv fn forget(mut w: gw.models.Workspace, repo: str) {
+    let kept: Vec<gw.models.RepoWorktree> = []
+    for r in w.repos { if r.repo_name != repo { kept.push(r.clone()) } }
+    w.repos = kept
+}
+
+/// Deletes a workspace after its `pre_delete` hook agrees, whatever state its worktrees are in.
+pub fn delete(name: str) needs { gw.App } fails { gw.Error } {
+    let w = recorded(name)?
+    gw.hooks.fire_or_warn("pre_delete", gw.hooks.Vars.of(w))?
+    let changed = "workspace $name changed after pre-delete checks"
+    let now = recorded(name)?
+    if now.created_at != w.created_at || now.path != w.path { fail gw.Error { msg: changed } }
+    run_teardowns(now.repos)
+    let dir = state_dir()?
+    let trash = {
+        let held = gw.state.lock(dir)?
+        defer std.sys.Fs.close_quiet(move held)
+        let locked = recorded(name)?
+        if locked.created_at != w.created_at || locked.path != w.path { fail gw.Error { msg: changed } }
+        delete_locked(dir, locked)?
+    }
+    if trash is .Some(path) { unlink_later(path) }
+    gw.stats.record("workspace_deleted", w)
+    gw.log.info("workspace ${std.text.fmt_quoted(name)} deleted")
+    gw.console.success("Workspace $name deleted")
+}
+
+/// Moves the workspace aside, drops its worktrees, record and branches, and returns where its
+/// bytes went. A failure before the record is gone puts the directory back.
+priv fn delete_locked(dir: str, w: gw.models.Workspace) -> Option<str> needs { gw.App } fails { gw.Error } {
+    gw.log.info("deleting workspace ${std.text.fmt_quoted(w.name)}")
+    let trash: Option<str> = .None
+    if gw.workspace.missing(w.path) {
+        gw.log.info("workspace ${std.text.fmt_quoted(w.name)} directory ${w.path} already missing; cleaning stale record")
+    } else {
+        let root = std.path.join(gw.workspace.parent(w.path), gw.workspace.TRASH)
+        let dest = std.path.join(root, "${gw.workspace.base(w.path)}-${std.sys.Clock.wall().ns}")
+        try {
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.Fs.rename(w.path, dest)?
+        } catch { e => fail gw.Error { msg: "quarantining workspace ${w.path}: $e" } }
+        trash = .Some(dest)
+    }
+    let errors: Vec<str> = []
+    for r in w.repos {
+        if (try gw.git.worktree_prune(r.source_repo)) is .Err(e) { errors.push("${r.repo_name}: pruning worktree: ${e.message()}") }
+    }
+    if errors.len() == 0 {
+        let gone: str = try {
+            let all = gw.state.load(dir)?
+            all.retain({ x => x.name != w.name })
+            gw.state.save(dir, all)?
+            ""
+        } catch { e => e.msg }
+        if gone.len() > 0 { errors.push(gone) }
+    }
+    if errors.len() > 0 {
+        if trash is .Some(from) {
+            if (try std.sys.Fs.rename(from, w.path)) is .Err(e) {
+                errors.push("restoring workspace root ${w.path}: $e")
+            } else {
+                for r in w.repos {
+                    if (try gw.git.worktree_repair(r.source_repo, r.worktree_path)) is .Err(e) { errors.push("${r.repo_name}: repairing worktree: ${e.message()}") }
+                }
+            }
+        }
+        fail gw.Error { msg: joined(errors) }
+    }
+    for r in w.repos { drop_branch(r, true) }
+    trash
+}
+
+/// Unlinks trash in a process of its own, so deleting a large workspace returns at once.
+priv fn unlink_later(path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, gw.log.Log } {
+    let started: str = try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args = ["unlink-trash", path.clone()]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true })?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => "",
+            .Err(e) => {
+                let std.sys.IoDetachError { child: left, error } = move e
+                std.sys.IoChild.abort(move left)
+                "$error"
+            },
+        }
+    } catch { e => "$e" }
+    if started.len() > 0 {
+        gw.log.warn("failed to spawn unlink for $path: $started")
+        if (try unlink(path)) is .Err(e) { gw.log.warn("failed to unlink quarantined workspace $path: ${e.msg}") }
+    }
+}
+
+/// Removes one item of a `.trash` directory, refusing any other path.
+pub fn unlink(path: str) needs { std.sys.Fs, std.sys.Clock } fails { gw.Error } {
+    let clean = std.path.normalize(path)
+    let name = gw.workspace.base(clean)
+    if gw.workspace.base(gw.workspace.parent(clean)) != gw.workspace.TRASH || name.len() == 0 || name == "." || name == ".." || name == gw.workspace.TRASH {
+        fail gw.Error { msg: "refusing to unlink $path: not a grove trash item" }
+    }
+    let last: str = ""
+    for _ in 0..10 {
+        // Something may still be writing into the tree, so give it a moment.
+        match try std.sys.Fs.remove_tree(clean) { .Ok(_) => return, .Err(e) => last = "$e" }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail gw.Error { msg: last }
+}
+
+pub struct Repaired { pub issues: Vec<gw.models.DoctorIssue>, pub fixed: u64 }
+
+/// Finds what `diagnose` finds, and repairs what it can.
+pub fn repair() -> Repaired needs { gw.App } fails { gw.Error } {
+    let dirs = gw.config.dirs()?
+    let fixed: u64 = 0
+    let issues: Vec<gw.models.DoctorIssue> = []
+    {
+        let held = gw.state.lock(dirs.state)?
+        defer std.sys.Fs.close_quiet(move held)
+        let all = gw.state.load(dirs.state)?
+        for found in gw.workspace.diagnose(all, dirs) {
+            let i = found.clone()
+            if i.issue == "workspace directory missing" {
+                let .Some(w) = gw.state.find(all, i.workspace) else { continue }
+                match try delete_locked(dirs.state, w) {
+                    .Ok(_) => { gw.stats.record("workspace_deleted", w); fixed += 1 },
+                    .Err(e) => i.issue.push("; cleanup failed: ${e.msg}"),
+                }
+            } else if i.repo is .Some(repo) {
+                let w = recorded(i.workspace)?
+                forget(mut w, repo)
+                gw.state.replace(dirs.state, w.name, w)?
+                fixed += 1
+            } else if i.issue.starts_with("leftover trash") { continue }
+            issues.push(i)
+        }
+    }
+    // Unlinking large trees must not hold up other gw processes, so the lock is gone by now.
+    for found in gw.workspace.diagnose(gw.state.load(dirs.state)?, dirs) {
+        let i = found.clone()
+        if !i.issue.starts_with("leftover trash") { continue }
+        if i.issue == "leftover trash" {
+            let failed: str = ""
+            for root in gw.workspace.trash_roots(gw.state.load(dirs.state)?, dirs) {
+                let item = std.path.join(root, i.workspace)
+                if (std.sys.Fs.exists(item) ?? false) && (try unlink(item)) is .Err(e) { failed = e.msg.clone() }
+            }
+            if failed.len() == 0 { fixed += 1 } else { i.suggested_action.push(" (failed: $failed)") }
+        }
+        issues.push(i)
+    }
+    Repaired { issues, fixed }
+}
+
+pub fn rename(old: str, new: str) needs { gw.App } fails { gw.Error } {
+    let dir = state_dir()?
+    let held = gw.state.lock(dir)?
+    defer std.sys.Fs.close_quiet(move held)
+    let before = recorded(old)?
+    if gw.state.find(gw.state.load(dir)?, new) is .Some(_) { fail gw.Error { msg: "workspace $new already exists" } }
+    let path = std.path.join(gw.workspace.parent(before.path), new)
+    if std.sys.Fs.exists(path) ?? false { fail gw.Error { msg: "directory $path already exists" } }
+    let after = before.clone()
+    after.name = new.clone()
+    after.path = path.clone()
+    for r in mut after.repos {
+        if r.worktree_path.starts_with(before.path) { r.worktree_path = "$path${r.worktree_path[before.path.len()..r.worktree_path.len()]}" }
+    }
+    gw.state.replace(dir, old, after)?
+    if (try std.sys.Fs.rename(before.path, path)) is .Err(e) {
+        gw.state.replace(dir, new, before)?
+        fail gw.Error { msg: "renaming directory: $e" }
+    }
+    for r in after.repos { gw.git.worktree_repair(r.source_repo, r.worktree_path) ?? () }
+    gw.log.info("workspace ${std.text.fmt_quoted(old)} renamed to ${std.text.fmt_quoted(new)}")
+    gw.console.success("Workspace $old renamed to $new")
+}
+
+/// Rebases every clean worktree onto its base branch.
+pub fn sync(w: gw.models.Workspace) needs { gw.App } {
+    gw.log.info("syncing workspace ${std.text.fmt_quoted(w.name)}")
+    let _ = std.tasks.par_map(w.repos.view_of(), { r => sync_one(r); true })
+}
+
+priv fn sync_one(r: gw.models.RepoWorktree) needs { gw.App } {
+    let n = r.repo_name.clone()
+    let dir = r.worktree_path.clone()
+    if (try gw.git.fetch(r.source_repo)) is .Err(e) { gw.console.warning("$n: fetch failed, using local state: ${e.message()}") }
+    match try gw.git.status(dir) {
+        .Err(e) => { gw.console.warning("$n: status check failed: ${e.message()}"); return },
+        .Ok(s) => if s.len() > 0 { gw.console.warning("$n: skipping (dirty working tree)"); return },
+    }
+    let .Some(base) = gw.git.base_branch(r.source_repo) else {
+        gw.console.warning("$n: could not determine base branch: git default-branch: could not determine default branch")
+        return
+    }
+    let .Some(d) = gw.git.drift(dir, base) else {
+        gw.console.warning("$n: cannot determine ahead/behind of $base")
+        return
+    }
+    if d.behind == 0 { gw.console.info("$n: ✓ up to date"); return }
+    let c = repo_settings(r.source_repo)
+    if c.pre_sync.len() > 0 { let _ = gw.hooks.shell(dir, c.pre_sync, false) }
+    if (try gw.git.Git.run(dir, ["rebase", base.clone()])) is .Err(e) {
+        gw.console.error("$n: rebase failed: ${e.message()}")
+        let _ = try gw.git.Git.run(dir, ["rebase", "--abort"])
+        return
+    }
+    gw.console.success("$n: rebased (${d.behind} commits)")
+    if c.post_sync.len() > 0 { let _ = gw.hooks.shell(dir, c.post_sync, false) }
+}
+
+/// Switches every worktree back to its recorded branch, then syncs it.
+pub fn reset(w: gw.models.Workspace, discard: bool) needs { gw.App } {
+    gw.log.info("resetting workspace ${std.text.fmt_quoted(w.name)}")
+    let _ = std.tasks.par_map(w.repos.view_of(), { r => reset_one(r, discard); true })
+}
+
+priv fn reset_one(r: gw.models.RepoWorktree, discard: bool) needs { gw.App } {
+    let n = r.repo_name.clone()
+    let live = match try gw.git.current_branch(r.worktree_path) {
+        .Ok(b) => b.clone(),
+        .Err(e) => { gw.console.warning("$n: cannot determine current branch: ${e.message()}"); return },
+    }
+    if live != r.branch {
+        let on: str = if live.len() == 0 { "detached HEAD" } else { live }
+        if !discard {
+            match try gw.git.status(r.worktree_path) {
+                .Err(e) => { gw.console.warning("$n: status check failed: ${e.message()}"); return },
+                .Ok(s) => if s.len() > 0 { gw.console.warning("$n: skipping (dirty working tree, on $on)"); return },
+            }
+        }
+        if (try gw.git.switch(r.worktree_path, r.branch, discard)) is .Err(e) {
+            gw.console.warning("$n: switch to ${r.branch} failed: ${e.message()}")
+            return
+        }
+        gw.console.info("$n: switched $on → ${r.branch}")
+    }
+    sync_one(r)
+}
+
+/// A local branch no worktree uses that is merged, or whose upstream is gone.
+@derive(std.Json, Eq)
+pub struct Stale {
+    pub repo: str
+    pub path: str
+    pub branch: str
+    pub reason: str
+    @std.Json(omit_empty: true)
+    pub base: str = ""
+}
+
+pub struct Survey { pub found: Vec<Stale>, pub errors: Vec<str> }
+
+/// Stale branches of `repos`, sorted by repo then branch. A branch that a workspace records, any
+/// worktree has checked out, or that may be a base is never one.
+pub fn stale_branches(repos: Vec<gw.discover.Repo>, all: Vec<gw.models.Workspace>, fetch: bool, gone: bool) -> Survey needs { gw.App } {
+    let per = std.tasks.par_map(repos.view_of(), { r =>
+        match try stale_in(r, all, fetch, gone) {
+            .Ok(found) => Survey { found: found.clone(), errors: [] },
+            .Err(e) => Survey { found: [], errors: ["${r.name}: ${e.msg}"] },
+        }
+    })
+    let out = Survey { found: [], errors: [] }
+    for s in per {
+        for f in s.found { out.found.push(f.clone()) }
+        for e in s.errors { out.errors.push(e.clone()) }
+    }
+    out.found.sort_by({ a, b => if a.repo == b.repo { std.text.cmp(a.branch, b.branch) } else { std.text.cmp(a.repo, b.repo) } })
+    out.errors.sort()
+    out
+}
+
+priv fn stale_in(r: gw.discover.Repo, all: Vec<gw.models.Workspace>, fetch: bool, gone: bool) -> Vec<Stale> needs { gw.App } fails { gw.Error } {
+    let out: Vec<Stale> = []
+    try {
+        if fetch && (try gw.git.Git.run(r.path, ["fetch", "--prune", "--quiet", "origin"])) is .Err(e) { fail gw.Error { msg: "fetch: ${e.message()}" } }
+        // Without a base there is nothing to be merged into.
+        let .Some(base) = gw.git.base_branch(r.path) else { return [] }
+        let keep = gw.git.base_names(r.path)?
+        for t in gw.git.worktrees(r.path)? { keep.push(t.branch.clone()) }
+        for w in all { for x in w.repos { if x.source_repo == r.path { keep.push(x.branch.clone()) } } }
+        let merged = gw.git.merged_branches(r.path, base)?
+        for b in gw.git.local_branches(r.path)? {
+            if b.head || keep.contains(b.name) { continue }
+            if merged.contains(b.name) {
+                out.push(Stale { repo: r.name.clone(), path: r.path.clone(), branch: b.name.clone(), reason: "merged", base: base.clone() })
+            } else if gone && b.gone {
+                out.push(Stale { repo: r.name.clone(), path: r.path.clone(), branch: b.name.clone(), reason: "gone" })
+            }
+        }
+    } catch {
+        gw.git.Failed { cmd, output } => fail gw.Error { msg: "git $cmd: $output" },
+        gw.Error { msg } => fail gw.Error { msg },
+    }
+    out
+}
