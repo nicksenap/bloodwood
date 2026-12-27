@@ -12,6 +12,7 @@ real workspaces.
 Needs Blood v0.0.25 and Clang 16 or newer. Only tested on macOS with Apple Silicon.
 
 ```sh
+blood pkg fetch
 blood build -o build/bwd
 ./build/bwd --help
 ```

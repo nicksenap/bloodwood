@@ -4,7 +4,7 @@
 set -euo pipefail; cd "$(dirname "$0")"
 export PATH="$HOME/.local/blood:$PATH"; out=$PWD/build; go=${GO_REPO:-../grove}; mkdir -p "$out"
 rm -rf "$out/alias"  # older runs left a symlink there, which blood refuses to load
-blood check; blood test
+blood pkg fetch; blood check; blood test
 blood build -o "$out/bwd"
 # Grove's tests expect a program called gw, so they get bwd through an alias of that name.
 mkdir -p "$out/alias"; ln -f "$out/bwd" "$out/alias/gw"; alias=$out/alias/gw
