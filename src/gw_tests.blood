@@ -18,6 +18,8 @@ test "flags may follow operands, join, and take values either way" {
 
 test "usage mistakes read as Cobra's do" {
     assert mistake(["status", "-z"]) == "unknown shorthand flag: 'z' in -z"
+    assert mistake(["status", "-é"]) == "unknown shorthand flag: 'Ã' in -é"
+    assert mistake(["list", "-jé"]) == "unknown shorthand flag: 'Ã' in -é"
     assert mistake(["status", "a", "b"]) == "accepts at most 1 arg(s), received 2"
     assert mistake(["docto"]) == "unknown command \"docto\" for \"gw\"\n\nDid you mean this?\n\tdoctor\n"
 }

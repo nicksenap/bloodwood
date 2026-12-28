@@ -1,0 +1,111 @@
+/// Presses every key in every state small menus can reach. Unlike the model in
+/// `ops_model_tests.blood`, this runs the real code: a state is a `Menu` in a form that can be compared.
+namespace gw.picker
+
+@derive(Eq, Hash)
+priv struct Page { shown: Vec<u64>, cursor: u64, top: u64, height: u64, filter: str, searching: bool }
+
+@derive(Eq, Hash)
+priv struct Screen { active: u64, pages: Vec<Page>, checked: Vec<str> }
+
+@derive(Eq, Show)
+priv enum Press { Type(str), Go(u64), Resize(u64) }
+
+/// The keys that are not text, by their place here.
+priv const KEYS: [Key; 14] = [.Space, .Up, .Down, .Left, .Right, .Enter, .Esc, .Tab, .Backspace, .PageUp, .PageDown, .Home, .End, .Unknown]
+
+priv struct Small { tabs: Vec<Tab>, tabbed: bool, longest: u64 = 1, rows: Vec<u64> = [] }
+
+priv fn start(d: Small) -> Menu {
+    let tabs: Vec<Tab> = [Tab { title: t.title.clone(), choices: t.choices.clone(), multi: t.multi } for t in d.tabs]
+    Menu.new("?", tabs, d.tabbed)
+}
+
+priv fn seen(m: Menu) -> Screen {
+    let checked: Vec<str> = [c.clone() for c in m.checked.items_view()]
+    checked.sort()
+    Screen {
+        active: m.active, checked,
+        pages: [Page { shown: l.shown.clone(), cursor: l.cursor, top: l.top, height: l.height, filter: l.filter.clone(), searching: l.searching } for l in m.lists],
+    }
+}
+
+priv fn menu(d: Small, s: Screen) -> Menu {
+    let m = start(d)
+    m.active = s.active
+    for i in 0..s.pages.len() {
+        let p = s.pages[i].clone()
+        m.lists[i].shown = p.shown.clone()
+        m.lists[i].cursor = p.cursor
+        m.lists[i].top = p.top
+        m.lists[i].height = p.height
+        m.lists[i].filter = p.filter.clone()
+        m.lists[i].searching = p.searching
+    }
+    for c in s.checked { m.checked.insert(c.clone()) }
+    m
+}
+
+impl verify.Model<Screen, Press> for Small {
+    fn init(d: Self, mut out: Vec<Screen>) { out.push(seen(start(d))) }
+
+    fn actions(d: Self, s: Screen, mut out: Vec<Press>) {
+        let p = s.pages[s.active].clone()
+        for k in ["/", "j", "k", "h", "l", "a", "b"] { if !p.searching || p.filter.len() < d.longest { out.push(.Type(k.clone())) } }
+        // A space is text to a search.
+        for i in 0..KEYS.len() { if i > 0 || !p.searching || p.filter.len() < d.longest { out.push(.Go(i)) } }
+        for r in d.rows { out.push(.Resize(r)) }
+    }
+
+    fn step(d: Self, s: Screen, a: Press) -> Option<Screen> {
+        let m = menu(d, s)
+        match a {
+            .Type(k) => { let _ = m.press(.Text(k.clone())) },
+            .Go(i) => { let _ = m.press(KEYS[i]) },
+            .Resize(rows) => m.resize(rows),
+        }
+        .Some(seen(m))
+    }
+
+    fn check(d: Self, s: Screen, mut out: Vec<verify.FailureId>) {
+        let m = menu(d, s)
+        let l = m.lists[m.active].clone()
+        let bad: Vec<str> = []
+        if l.shown.len() > 0 && l.cursor >= l.shown.len() { bad.push("cursor past the end") }
+        if l.shown.len() > 0 && !m.view().contains("❯") { bad.push("cursor off screen") }
+        for i in 0..l.choices.len() {
+            if l.shown.contains(i) != std.text.lower(l.choices[i]).contains(std.text.lower(l.filter)) { bad.push("filter ignored") }
+        }
+        let offered: Vec<str> = []
+        for t in d.tabs { for c in t.choices { offered.push(c.clone()) } }
+        if m.press(.Enter) is .Done(got) {
+            for c in got { if !offered.contains(c) { bad.push("picked what was not offered") } }
+            if !m.tabbed && l.multi && s.checked.len() == 0 && got.len() > 0 { bad.push("picked without a check") }
+        }
+        let m = menu(d, s)
+        if !(m.press(.Interrupt) is .Cancel) { bad.push("ctrl-c ignored") }
+        // Esc closes a search, then cancels, so holding it always gets out.
+        let m = menu(d, s)
+        let _ = m.press(.Esc)
+        if s.pages[s.active].filter.len() > 0 || s.pages[s.active].searching { if !(m.press(.Esc) is .Cancel) { bad.push("esc does not get out") } }
+        for b in bad { out.push(verify.FailureId.invariant("menu", .Custom(b.clone()))) }
+    }
+}
+
+priv fn explored(d: Small) -> verify.Proof<Press> { verify.spec<Small, Screen, Press>(d.clone()).try_explore(.{ name: "menu" }).verdict }
+
+test "every key in every state of a list to check" {
+    explored(Small { tabs: [Tab { title: "", choices: ["a", "b", "ab", "B"], multi: true }], tabbed: false, longest: 2 }).assert_proved()
+}
+
+test "every key in every state of two tabs" {
+    explored(Small { tabs: [Tab { title: "x", choices: ["a", "b"], multi: true }, Tab { title: "y", choices: ["b", "l"] }], tabbed: true }).assert_proved()
+}
+
+test "every key in every state of an empty list" {
+    explored(Small { tabs: [Tab { title: "", choices: [] }], tabbed: false }).assert_proved()
+}
+
+test "every key in every state of a list that scrolls" {
+    explored(Small { tabs: [Tab { title: "", choices: ["a", "b", "c", "d", "ab", "e", "f", "g"] }], tabbed: false, rows: [10, 13] }).assert_proved()
+}

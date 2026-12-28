@@ -48,6 +48,7 @@ pub fn Menu.resize(mut m: Menu, rows: u64) {
     for l in mut m.lists {
         let used = 6 + bar + (if l.filter.len() > 0 || l.searching { 1 } else { 0 })
         l.height = if rows > used + 5 { rows - used } else { 5 }
+        l.scroll()
     }
 }
 

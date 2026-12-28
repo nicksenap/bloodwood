@@ -1,0 +1,206 @@
+/// Rules that hold for every input, tried on random ones. A failure is shrunk to a small input.
+namespace gw.properties
+
+/// Text with what quoting, URLs and tables trip over well represented.
+priv fn text(mut t: std.Tape) -> str {
+    let odd: Vec<str> = ["'", "\"", "\\", "\n", "\r", "\t", " ", "$", "`", "{name}", "{path}", "\u{1b}[1m", "&", "<", "\u{2028}", "é", "漢", "=", "#", "]", "\u{7f}", "\u{1}"]
+    let out: str = ""
+    for _ in 0..t.pick(7) { if t.bool() { out.push(odd[t.pick(odd.len())]) } else { out.push(t.utf8(4)) } }
+    out
+}
+
+priv fn word(mut t: std.Tape) -> str {
+    let letters = "abcxyz019-_"
+    let out: str = ""
+    for _ in 0..t.uint_span(1, 6) { let i = t.pick(letters.len()); out.push(letters[i..i + 1]) }
+    out
+}
+
+priv fn words(mut t: std.Tape, max: u64) -> Vec<str> { [text(mut t) for _ in 0..t.pick(max + 1)] }
+
+test "any config survives being written and read back" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let cfg = gw.models.Config { repo_dirs: words(mut t, 3), workspace_dir: text(mut t), state_dir: text(mut t), repos_dir: text(mut t) }
+        // Names are numbered to be different and already in order.
+        for i in 0..t.pick(4) { cfg.presets.push(gw.models.Preset { name: "$i${word(mut t)}", repos: words(mut t, 3) }) }
+        for i in 0..t.pick(4) {
+            cfg.hooks.push(gw.models.Hook {
+                name: "$i${text(mut t)}", command: text(mut t), description: text(mut t), stream: t.bool(), timeout: text(mut t), on_failure: text(mut t),
+            })
+        }
+        cfg.preset_table = cfg.presets.len() > 0 || t.bool()
+        cfg.hook_table = cfg.hooks.len() > 0 || t.bool()
+        t.show("config", gw.config.render(cfg))
+        (try gw.config.parse(gw.config.render(cfg))) is .Ok(back) && back == cfg
+    }
+}
+
+test "any state survives being saved and loaded" (seed: u64) {
+    provide { std.sys.MemFs, gw.User.Of("/h", [], false, "gw") } {
+        verify.property(seed: seed, trials: 300) { mut t =>
+            let all: Vec<gw.models.Workspace> = []
+            for _ in 0..t.pick(4) {
+                let w = gw.models.Workspace { name: text(mut t), path: text(mut t), branch: text(mut t), created_at: text(mut t), repos: [] }
+                for _ in 0..t.pick(3) {
+                    w.repos.push(gw.models.RepoWorktree {
+                        repo_name: text(mut t), source_repo: text(mut t), worktree_path: text(mut t), branch: text(mut t),
+                        preserve_branch: if t.bool() { .Some(true) } else { .None },
+                    })
+                }
+                if t.bool() { w.source = .Some(gw.models.Source { provider: text(mut t), url: text(mut t), r#ref: text(mut t), title: text(mut t) }) }
+                all.push(w)
+            }
+            (try gw.state.save("/h/.grove", all)) is .Ok(_) && (try gw.state.load("/h/.grove")) is .Ok(back) && back == all
+        }
+    }
+}
+
+test "broken files are errors, not crashes" (seed: u64) {
+    provide { gw.User.Of("/h", [], false, "gw") } {
+        verify.property(seed: seed, trials: 500) { mut t =>
+            let parts: Vec<str> = ["[", "]", "{", "}", "\"", ",", ":", "=", "null", "1", "[hooks]\n", "[presets.a]\n", "repos", "repo_dirs", "\"name\"", "\n", "'''", "\\u"]
+            let s: str = ""
+            for _ in 0..t.pick(12) { if t.pick(4) == 0 { s.push(text(mut t)) } else { s.push(parts[t.pick(parts.len())]) } }
+            t.show("file", s)
+            let _ = try gw.config.parse(s)
+            let _ = try gw.config.parse_repo(s, "x")
+            let _ = try gw.state.decode(s, "x")
+            let _ = try gw.plugin.extract(t.bytes(40), "gw-x")
+            let _ = gw.picker.decode(t.bytes(6))
+            true
+        }
+    }
+}
+
+/// Reads `s` as a shell reads one word, or `.None` if a special character is left bare.
+priv fn unquoted(s: str) -> Option<str> {
+    let out: str = ""
+    let inside = false
+    let escaped = false
+    for c in s.chars() {
+        if inside { if c == '\'' { inside = false } else { std.text.push_scalar(mut out, c) } }
+        else if escaped { std.text.push_scalar(mut out, c); escaped = false }
+        else if c == '\\' { escaped = true }
+        else if c == '\'' { inside = true }
+        else { return .None }
+    }
+    if inside || escaped { .None } else { .Some(out) }
+}
+
+test "a hook value is always one shell word, whatever is in it" (seed: u64) {
+    verify.property(seed: seed, trials: 500) { mut t =>
+        let v = gw.hooks.Vars { name: "x${text(mut t)}", path: "x${text(mut t)}", branch: "x${text(mut t)}" }
+        let got = gw.hooks.expand("{name}\u{0}{path}\u{0}{branch}", v).split("\u{0}")
+        // `text` may itself hold a NUL, which no path or branch can.
+        t.assume(got.len() == 3)
+        unquoted(got[0]) == Option<str>.Some(v.name.clone()) && unquoted(got[1]) == Option<str>.Some(v.path.clone()) && unquoted(got[2]) == Option<str>.Some(v.branch.clone())
+    }
+}
+
+test "a password in a URL never reaches the log" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let secret = "S3CRET${word(mut t)}"
+        let user: str = if t.bool() { "${word(mut t)}:" } else { "" }
+        let line = "${text(mut t)} https://$user$secret@${word(mut t)}/x ${text(mut t)}"
+        t.show("line", line)
+        !gw.git.redact(line).contains("S3CRET")
+    }
+}
+
+test "a table never overflows a terminal with room for its columns" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let columns = t.uint_span(1, 5)
+        let row: Vec<str> = ["Head" for _ in 0..columns]
+        let rows: Vec<Vec<str>> = []
+        for _ in 0..t.pick(5) { rows.push([t.ascii(30).replace("\n", " ").replace("\r", " ") for _ in 0..columns]) }
+        let width = t.uint_span(columns * 4 + 2 * columns, 120)
+        let out = gw.output.table(row, rows, width)
+        t.show("width $width", out)
+        for line in out.lines() { if gw.output.cells(line) > width { return false } }
+        true
+    }
+}
+
+/// Reads what `gw.output.tsv` writes.
+priv fn read_tsv(s: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell: str = ""
+    let quoted = false
+    let i: u64 = 0
+    let b = std.bytes.of_str(s)
+    let from: u64 = 0
+    while i < b.len() {
+        if b[i] == '"' { cell.push(s[from..i]); from = i + 1
+            if quoted && i + 1 < b.len() && b[i + 1] == '"' { cell.push("\""); i += 1; from = i + 1 } else { quoted = !quoted }
+        } else if !quoted && (b[i] == '\t' || b[i] == '\n') {
+            cell.push(s[from..i]); from = i + 1
+            row.push(cell.clone()); cell = ""
+            if b[i] == '\n' { rows.push(row.clone()); row = [] }
+        }
+        i += 1
+    }
+    rows
+}
+
+test "tsv reads back as it was" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let columns = t.uint_span(1, 4)
+        let rows: Vec<Vec<str>> = []
+        for _ in 0..t.pick(4) { rows.push([text(mut t) for _ in 0..columns]) }
+        read_tsv(gw.output.tsv(rows)) == rows
+    }
+}
+
+test "any command line is run, helped with or refused" (seed: u64) {
+    verify.property(seed: seed, trials: 500) { mut t =>
+        let known: Vec<str> = ["ws", "list", "status", "create", "preset", "add", "delete", "-", "--", "-r", "--repos", "--repos=a,b", "-b", "-j", "-jo", "-o", "--output=", "--json=false", "-h", "--help", "help", "-n", "--min-age", "prune"]
+        let argv: Vec<str> = []
+        for _ in 0..t.pick(7) { argv.push(if t.pick(4) == 0 { text(mut t) } else { known[t.pick(known.len())].clone() }) }
+        t.show("argv", std.text.join(argv, " | "))
+        let _ = try gw.cli.parse("gw", gw.commands("gw"), argv)
+        let _ = gw.cli.complete("gw", gw.commands("gw"), argv)
+        // Nothing after `--` is taken for a flag.
+        let word = "-${word(mut t)}"
+        (try gw.cli.parse("gw", gw.commands("gw"), ["status", "--", word.clone()])) is .Ok(.Run(p)) && p.arg(0) == word
+    }
+}
+
+test "only what is in .trash can be unlinked, however the path is spelled" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for d in ["/w/.trash/a-1/x", "/w/keep/.git", "/keep"] { std.sys.Fs.make_dir_all(d)? }
+        verify.property(seed: seed, trials: 500) { mut t =>
+            let parts: Vec<str> = ["..", ".", "", "w", "keep", ".trash", "a-1", "x", ".git"]
+            let path: str = "/"
+            for _ in 0..t.pick(8) { path.push("/${parts[t.pick(parts.len())]}") }
+            t.show("path", path)
+            let _ = try gw.ops.unlink(path)
+            (std.sys.Fs.exists("/w/keep/.git") ?? false) && (std.sys.Fs.exists("/keep") ?? false) && (std.sys.Fs.exists("/w/.trash") ?? false)
+        }
+    }
+}
+
+test "every spelling of a remote is the same repository" (seed: u64) {
+    provide { std.sys.MemFs } {
+        verify.property(seed: seed, trials: 300) { mut t =>
+            let host = "${word(mut t)}.com"
+            let path = "${word(mut t)}/${word(mut t)}"
+            let id = gw.git.identity("https://$host/$path")
+            let same: Vec<str> = ["git@$host:$path.git", "ssh://git@$host/$path", "https://u:p@${std.text.upper(host)}/$path.git", " https://$host/$path/ "]
+            for s in same { if gw.git.identity(s) != id { t.show("url", s); return false } }
+            id.len() > 0 && gw.git.identity("https://$host/${path}x") != id
+        }
+    }
+}
+
+test "times and ages never overflow" (seed: u64) {
+    verify.property(seed: seed, trials: 500) { mut t =>
+        let units: Vec<str> = ["", "h", "d", "w", "ms", "m", "s", "."]
+        let n = "${t.draw<u64>()}${units[t.pick(units.len())]}"
+        t.show("age", n)
+        let _ = gw.hooks.duration("$n$n")
+        let _ = gw.hooks.duration(n)
+        // An age longer than all of history would match nothing, or everything.
+        match try gw.commands.min_age(n) { .Ok(s) => s >= 0, .Err(_) => true }
+    }
+}

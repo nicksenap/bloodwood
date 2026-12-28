@@ -28,23 +28,31 @@ Plugins are shared with Grove and keep their `gw-<name>` names.
 
 ## How it is checked
 
-`./run.sh` needs Go, Python 3 and a Grove checkout in `../grove` (or `GO_REPO`). It runs:
+`./run.sh` needs Go and a Grove checkout in `../grove` (or `GO_REPO`). It runs the Blood tests, then
+Grove's own Go e2e suite against the Blood binary. CI runs it on Linux and macOS. Everything happens in
+memory or in temporary home directories.
 
-- the Blood unit tests, including a model of how `create`, `delete`, `rename` and `doctor --fix` interact
-- Grove's own Go e2e suite, against the Blood binary
-- `parity/scenario.py`: the same steps with both programs, comparing output and what is left on disk
-- `parity/parity.py`: read-only commands in every format, and timings with `--bench`
-
-Those tests expect a program called `gw`, so `run.sh` runs `bwd` through an alias of that name. Run as
+Grove's tests expect a program called `gw`, so `run.sh` runs `bwd` through an alias of that name. Run as
 `gw`, it calls itself `gw` in help and messages.
 
-All of it runs in temporary home directories. CI runs `./run.sh` on Linux and macOS.
+Besides ordinary unit tests, the Blood tests are:
 
-### The model
+- `src/ops_model_tests.blood`: a model of how `create`, `delete`, `rename` and `doctor --fix` interact.
+  It covers every state two processes can reach when steps fail and either process can die at any step,
+  and shows that the lock always comes free again.
+- `src/ops_faults_tests.blood`: the real code of the commands that change workspaces, on a disk and a
+  fake git in memory. Each command is broken at every step, once by an error and once by dying, and must
+  end where the model says it can. Random runs of commands must leave what they reported.
+- `src/picker_model_tests.blood`: the real menu code, with every key pressed in every state small menus
+  can reach.
+- `src/property_tests.blood`: rules for any input, such as files reading back as written, hook values
+  staying one shell word, and passwords staying out of the log.
 
-`src/ops_model_tests.blood` uses Blood's `verify` package to check every state two processes can reach
-when git or disk steps fail and either process can die at any step. It checks the design, not the code.
-It found three ways to lose a workspace, all shared with the Go version and not fixed yet:
+The random tests use the same seeds each time. To try others: `blood test --seeds 1000:300`.
+
+### Known ways to lose work
+
+All are shared with the Go version and not fixed yet:
 
 - `rename` is killed between saving the new name and moving the directory. `doctor --fix` then drops
   the record. The files stay on disk, but `bwd` no longer knows them.
@@ -52,6 +60,8 @@ It found three ways to lose a workspace, all shared with the Go version and not 
   killed too. `doctor --fix` then drops the record and deletes the files.
 - `doctor --fix` looks through `.trash` without the lock, so it can delete files that a failing
   `delete` in another process is about to put back.
+
+`KNOWN` in `src/ops_faults_tests.blood` lists the smaller leftovers too, such as branches nobody records.
 
 ## Timings
 
@@ -70,8 +80,6 @@ Medians on one Apple Silicon Mac, against Grove v1.1.22. Most of `status` is `gi
 - The bash, zsh and fish completion scripts are new and not yet tested in a real shell.
 - Plugins are downloaded with `curl`, because Blood's TLS is unaudited.
 - Error text for invalid TOML and unreadable files can differ.
-
-`spike/` holds the first feasibility probes.
 
 ## License
 
