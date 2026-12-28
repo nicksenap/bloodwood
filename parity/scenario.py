@@ -4,7 +4,7 @@ every step's output plus what is left on disk: state, config, stats, branches, w
 
     scenario.py GO_GW BLOOD_GW
 """
-import json, os, pty, re, select, shutil, subprocess, sys, tempfile, time
+import json, os, pty, re, select, shutil, subprocess, sys, tempfile, termios, time
 
 go, blood = map(os.path.abspath, sys.argv[1:3])
 base = os.path.realpath(tempfile.mkdtemp(prefix="gw-scenario-"))
@@ -46,7 +46,10 @@ class World:
     def type(self, *args, keys=(), cwd=home):
         """Runs in a terminal, pressing `keys`; compares the final screen text and exit code."""
         pid, fd = pty.fork()
-        if pid == 0: os.chdir(cwd); os.execve(self.gw, [self.gw, *args], self.env)
+        if pid == 0:
+            # Keys typed while no program reads them would be echoed at a random place in its output.
+            mode = termios.tcgetattr(0); mode[3] &= ~termios.ECHO; termios.tcsetattr(0, termios.TCSANOW, mode)
+            os.chdir(cwd); os.execve(self.gw, [self.gw, *args], self.env)
         out = b""
         def drain(t):
             nonlocal out

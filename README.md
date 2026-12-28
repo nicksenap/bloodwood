@@ -9,7 +9,7 @@ real workspaces.
 
 ## Build
 
-Needs Blood v0.0.25 and Clang 16 or newer. Only tested on macOS with Apple Silicon.
+Needs Blood v0.0.25 and Clang 16 or newer. Tested on macOS (Apple Silicon) and Linux (x86-64).
 
 ```sh
 blood pkg fetch
