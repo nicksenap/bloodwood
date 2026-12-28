@@ -349,9 +349,15 @@ pub fn delete(name: str) needs { gw.App } fails { gw.Error } {
     gw.console.success("Workspace $name deleted")
 }
 
-/// Moves the workspace aside, drops its worktrees, record and branches, and returns where its
+/// Moves the workspace aside, drops its record, worktrees and branches, and returns where its
 /// bytes went. A failure before the record is gone puts the directory back.
 priv fn delete_locked(dir: str, w: gw.models.Workspace) -> Option<str> needs { gw.App } fails { gw.Error } {
+    // Without its source repo, a worktree and its branch could not be cleaned up.
+    let errors: Vec<str> = []
+    for r in w.repos {
+        if (try gw.git.worktrees(r.source_repo)) is .Err(e) { errors.push("${r.repo_name}: reading worktree registration: ${e.message()}") }
+    }
+    if errors.len() > 0 { fail gw.Error { msg: joined(errors) } }
     gw.log.info("deleting workspace ${std.text.fmt_quoted(w.name)}")
     let trash: Option<str> = .None
     if gw.workspace.missing(w.path) {
@@ -365,19 +371,13 @@ priv fn delete_locked(dir: str, w: gw.models.Workspace) -> Option<str> needs { g
         } catch { e => fail gw.Error { msg: "quarantining workspace ${w.path}: $e" } }
         trash = .Some(dest)
     }
-    let errors: Vec<str> = []
-    for r in w.repos {
-        if (try gw.git.worktree_prune(r.source_repo)) is .Err(e) { errors.push("${r.repo_name}: pruning worktree: ${e.message()}") }
-    }
-    if errors.len() == 0 {
-        let gone: str = try {
-            let all = gw.state.load(dir)?
-            all.retain({ x => x.name != w.name })
-            gw.state.save(dir, all)?
-            ""
-        } catch { e => e.msg }
-        if gone.len() > 0 { errors.push(gone) }
-    }
+    let gone: str = try {
+        let all = gw.state.load(dir)?
+        all.retain({ x => x.name != w.name })
+        gw.state.save(dir, all)?
+        ""
+    } catch { e => e.msg }
+    if gone.len() > 0 { errors.push(gone) }
     if errors.len() > 0 {
         if trash is .Some(from) {
             if (try std.sys.Fs.rename(from, w.path)) is .Err(e) {
@@ -390,7 +390,15 @@ priv fn delete_locked(dir: str, w: gw.models.Workspace) -> Option<str> needs { g
         }
         fail gw.Error { msg: joined(errors) }
     }
-    for r in w.repos { drop_branch(r, true) }
+    // Git cannot bring a pruned worktree back, so prune only once nothing can fail and need the
+    // workspace restored.
+    for r in w.repos {
+        if (try gw.git.worktree_prune(r.source_repo)) is .Err(e) {
+            gw.log.warn("failed to prune worktree of ${r.repo_name}: ${e.message()}")
+            gw.console.warning("${r.repo_name}: failed to prune worktree: ${e.message()}")
+        }
+        drop_branch(r, true)
+    }
     trash
 }
 

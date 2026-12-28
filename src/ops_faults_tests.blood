@@ -1,0 +1,557 @@
+/// Runs the real code of `ops.blood` on a disk and a git held in memory, and breaks it at every step
+/// it takes that changes something: once with that one step failing, once with the process dying there.
+///
+/// The git here knows only what `git.blood` asks of it. Grove's own e2e tests cover the real one.
+namespace gw.ops_faults
+
+/// What goes wrong, counting the steps that change the disk or a repo from zero.
+@derive(Copy, Eq, Show)
+priv enum Fault { Never, Fails { at: u64 }, Dies { at: u64 } }
+
+@derive(Eq)
+priv struct Tree { id: u64, repo: str, path: str, branch: str }
+
+@derive(Eq)
+priv struct Branch { repo: str, name: str }
+
+priv struct Repos { branches: Vec<Branch>, trees: Vec<Tree>, made: u64 = 0 }
+
+priv struct Steps { fault: Fault = .Never, taken: u64 = 0, hit: bool = false, paused: bool = false }
+
+/// The injected faults, and what git knows.
+priv shareable service Lab {
+    /// Takes one step, saying whether it may happen.
+    fn step() -> bool
+    fn arm(f: Fault)
+    /// Whether the armed fault struck.
+    fn struck() -> bool
+    /// Lets the fake git use the disk without counting its steps.
+    fn pause(on: bool)
+    fn repos() -> Repos
+    fn keep(r: Repos)
+}
+
+priv layer Lab.Mem: Lab {
+    let steps: std.sync.Shared<std.sync.Mutex<Steps>> = std.sync.Shared.new_mutex<Steps>(Steps {})
+    let held: std.sync.Shared<std.sync.Mutex<Repos>> = std.sync.Shared.new_mutex<Repos>(Repos { branches: [], trees: [] })
+    fn step() -> bool {
+        std.sync.Shared.with_mutex<Steps, bool>(steps, { mut s =>
+            if s.paused { true } else {
+                let n = s.taken
+                s.taken += 1
+                let ok = match s.fault { .Never => true, .Fails { at } => n != at, .Dies { at } => n < at }
+                if !ok { s.hit = true }
+                ok
+            }
+        })
+    }
+    fn arm(f: Fault) { std.sync.Shared.with_mutex<Steps, ()>(steps, { mut s => s = Steps { fault: f } }) }
+    fn struck() -> bool { std.sync.Shared.with_mutex<Steps, bool>(steps, { mut s => s.hit }) }
+    fn pause(on: bool) { std.sync.Shared.with_mutex<Steps, ()>(steps, { mut s => s.paused = on }) }
+    fn repos() -> Repos { std.sync.Shared.with_mutex<Repos, Repos>(held, { mut r => r.clone() }) }
+    fn keep(r: Repos) { std.sync.Shared.with_mutex<Repos, ()>(held, { mut h => h = r.clone() }) }
+}
+
+priv fn guard(path: str) needs { Lab } fails { std.sys.IoError } { if !Lab.step() { fail std.sys.io(.Denied, path) } }
+
+/// A disk whose changes are steps. Reading always works.
+priv layer Breakable: std.sys.Fs needs { std.sys.Fs, Lab } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { guard(path)?; std.sys.Fs.write(path, bytes)? }
+    fn remove(path: str) fails { std.sys.IoError } { guard(path)?; std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { guard(from)?; std.sys.Fs.rename(from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { guard(path)?; std.sys.Fs.create_dir_mode(path, mode)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { guard(path)?; std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { guard(path)?; std.sys.Fs.remove_tree(path)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { guard("")?; std.sys.Fs.write_all(fd, bytes)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how != std.sys.OpenHow.Read { guard(path.display_safe())? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { guard(path.display_safe())?; std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { guard(from.display_safe())?; std.sys.Fs.rename_os(from, to)? }
+    ..
+}
+
+priv fn refuse(why: str) fails { gw.git.Failed } { fail gw.git.Failed { cmd: "fake", output: why.clone() } }
+
+priv fn has(r: Repos, repo: str, branch: str) -> bool { r.branches.contains(Branch { repo: repo.clone(), name: branch.clone() }) }
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn add_tree(mut r: Repos, repo: str, path: str, branch: str) needs { std.sys.Fs } fails { gw.git.Failed } {
+    if there(path) { refuse("$path already exists")? }
+    if !has(r, repo, branch) { refuse("invalid reference: $branch")? }
+    for t in r.trees { if t.repo == repo && t.branch == branch { refuse("$branch is already checked out")? } }
+    r.made += 1
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text(std.path.join(path, ".git"), "${r.made}")?
+    } catch { e => refuse("$e")? }
+    r.trees.push(Tree { id: r.made, repo: repo.clone(), path: path.clone(), branch: branch.clone() })
+}
+
+/// Git's answer to a command that changes `r`.
+priv fn change(mut r: Repos, dir: str, a: Vec<str>) needs { std.sys.Fs } fails { gw.git.Failed } {
+    if a[0] == "branch" && a[1] == "--no-track" {
+        if has(r, dir, a[2]) { refuse("a branch named ${a[2]} already exists")? }
+        r.branches.push(Branch { repo: dir.clone(), name: a[2].clone() })
+    } else if a[0] == "branch" {
+        if !has(r, dir, a[2]) { refuse("branch ${a[2]} not found")? }
+        for t in r.trees { if t.repo == dir && t.branch == a[2] { refuse("${a[2]} is checked out at ${t.path}")? } }
+        r.branches.retain({ b => b.repo != dir || b.name != a[2] })
+    } else if a[1] == "add" {
+        add_tree(mut r, dir, a[2], a[3])?
+    } else if a[1] == "remove" {
+        if !there(a[2]) { refuse("${a[2]} is not a working tree")? }
+        r.trees.retain({ t => t.repo != dir || t.path != a[2] })
+        try { std.sys.Fs.remove_tree(a[2])? } catch { e => refuse("$e")? }
+    } else if a[1] == "prune" {
+        let kept: Vec<Tree> = []
+        for t in r.trees { if t.repo != dir || there(t.path) { kept.push(t.clone()) } }
+        r.trees = kept
+    } else if a[1] == "repair" {
+        // Git forgets a pruned worktree for good, so there is nothing left to repair.
+        let id = std.sys.Fs.read_text(std.path.join(a[2], ".git")) ?? ""
+        let known = false
+        for t in mut r.trees { if "${t.id}" == id { t.path = a[2].clone(); known = true } }
+        if !known { refuse("unable to locate repository")? }
+    } else {
+        refuse("fake git does not know ${std.text.join(a, " ")}")?
+    }
+}
+
+priv layer FakeGit: gw.git.Git needs { std.sys.Fs, Lab } {
+    fn run(dir: str, a: Vec<str>) -> str fails { gw.git.Failed } {
+        let r = Lab.repos()
+        match a[0] {
+            "fetch" | "status" | "check-ref-format" => return "",
+            "symbolic-ref" => return "origin/main",
+            "rev-parse" => {
+                let name = std.text.strip_prefix(a[a.len() - 1], "refs/heads/") ?? ""
+                if !has(r, dir, name) { refuse("unknown revision")? }
+                return ""
+            },
+            "worktree" if a[1] == "list" => {
+                let out: str = "worktree $dir\nbranch refs/heads/main\n"
+                for t in r.trees { if t.repo == dir { out.push("\nworktree ${t.path}\nbranch refs/heads/${t.branch}\n") } }
+                return out
+            },
+            "branch" if a[1] == "--show-current" => {
+                for t in r.trees { if t.path == dir { return t.branch.clone() } }
+                refuse("not a git repository")?
+                return ""
+            },
+            _ => {},
+        }
+        if !Lab.step() { refuse("injected")? }
+        Lab.pause(true)
+        let done = try change(mut r, dir, a)
+        Lab.pause(false)
+        if done is .Err(e) { fail gw.git.Failed { cmd: e.cmd.clone(), output: e.output.clone() } }
+        Lab.keep(r)
+        ""
+    }
+    fn tool(_program: str, _dir: str, _args: Vec<str>) -> Option<str> { .None }
+}
+
+/// A command as a user gives it. Workspaces and repos go by their place in `PLACES` and `REPOS`.
+@derive(Eq, Show, Copy)
+priv enum Cmd {
+    Create { ws: u64, branch: u64, repos: [bool; 3] },
+    Delete { ws: u64 },
+    Rename { ws: u64, to: u64 },
+    Add { ws: u64, repos: [bool; 3] },
+    Remove { ws: u64, repos: [bool; 3] },
+    Doctor,
+}
+
+priv const PLACES: [str; 4] = ["one", "two", "new", "uno"]
+priv const REPOS: [str; 3] = ["api", "web", "lib"]
+/// `kept` is a branch of the user's own in api, older than any workspace.
+priv const BRANCHES: [str; 5] = ["one", "two", "new", "uno", "kept"]
+priv const KEPT: u64 = 4
+
+priv fn chosen(repos: [bool; 3]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..3 { if repos[i] { out.push(REPOS[i].clone()) } }
+    out
+}
+
+priv fn picks(repos: [bool; 3]) -> Vec<gw.ops.Pick> { [gw.ops.Pick { name: n.clone(), path: "/src/$n" } for n in chosen(repos)] }
+
+/// Does `c`, returning what it reported as wrong.
+priv fn perform(c: Cmd) -> str needs { gw.App } {
+    try {
+        match c {
+            .Create { ws, branch, repos } => gw.ops.create(gw.ops.Plan { name: PLACES[ws].clone(), branch: BRANCHES[branch].clone(), repos: picks(repos) })?,
+            .Delete { ws } => gw.ops.delete(PLACES[ws])?,
+            .Rename { ws, to } => gw.ops.rename(PLACES[ws], PLACES[to])?,
+            .Add { ws, repos } => gw.ops.add_repos(PLACES[ws], picks(repos))?,
+            .Remove { ws, repos } => gw.ops.remove_repos(PLACES[ws], chosen(repos), false)?,
+            .Doctor => {
+                let r = gw.ops.repair()?
+                if r.fixed < r.issues.len() { fail gw.Error { msg: "not all fixed" } }
+            },
+        }
+        ""
+    } catch { e => "failed: ${e.msg}" }
+}
+
+/// Everything a user can lose. Each worktree a test makes holds a file `work`.
+@derive(Eq)
+priv struct Seen {
+    records: Vec<gw.models.Workspace>
+    /// Workspace directories, and worktrees with work in them, in place.
+    dirs: Vec<str>
+    work: Vec<str>
+    /// Worktrees with work in `.trash`, by the path they had.
+    trashed: Vec<str>
+    branches: Vec<Branch>
+    trees: Vec<Tree>
+}
+
+priv fn look() -> Seen needs { std.sys.Fs, gw.User, Lab } fails { gw.Error } {
+    let r = Lab.repos()
+    let s = Seen { records: gw.state.load("/h/.grove")?, dirs: [], work: [], trashed: [], branches: r.branches.clone(), trees: r.trees.clone() }
+    s.records.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    s.branches.sort_by({ a, b => std.text.cmp("${a.repo} ${a.name}", "${b.repo} ${b.name}") })
+    s.trees.sort_by({ a, b => std.text.cmp(a.path, b.path) })
+    for p in PLACES {
+        if there("/w/$p") { s.dirs.push("/w/$p") }
+        for n in REPOS { if there("/w/$p/$n/work") { s.work.push("/w/$p/$n") } }
+    }
+    for item in gw.workspace.sorted_names("/w/.trash") {
+        let from = (std.text.split_once(item, "-") ?? std.text.Pair { before: "", after: "" }).before.clone()
+        for n in REPOS { if there("/w/.trash/$item/$n/work") { s.trashed.push("/w/$from/$n") } }
+    }
+    s
+}
+
+/// Puts work in every recorded worktree that has none.
+priv fn work() needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    for w in gw.state.load("/h/.grove")? {
+        for r in w.repos { if there(r.worktree_path) { std.sys.write_text("${r.worktree_path}/work", "precious") ?? () } }
+    }
+}
+
+priv fn owner(s: Seen, tree: str) -> Option<gw.models.RepoWorktree> {
+    for w in s.records { for r in w.repos { if r.worktree_path == tree { return .Some(r.clone()) } } }
+    .None
+}
+
+priv fn recorded_branch(s: Seen, b: Branch) -> bool {
+    for w in s.records { for r in w.repos { if r.source_repo == b.repo && r.branch == b.name { return true } } }
+    false
+}
+
+/// What is wrong with `now`, given what there was `before`.
+priv fn problems(before: Seen, now: Seen) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in now.records {
+        for r in w.repos {
+            let was = owner(before, r.worktree_path) is .Some(_)
+            let in_place = now.work.contains(r.worktree_path)
+            // `rename` moves work, so ask for it wherever it was recorded before or is recorded now.
+            if was && before.work.contains(r.worktree_path) && !in_place && !now.trashed.contains(r.worktree_path) { out.push("work lost") }
+            if !now.branches.contains(Branch { repo: r.source_repo.clone(), name: r.branch.clone() }) { out.push("branch lost") }
+            let registered = false
+            for t in now.trees { if t.path == r.worktree_path && t.repo == r.source_repo && t.branch == r.branch { registered = true } }
+            if in_place && !registered { out.push("not a worktree") }
+        }
+    }
+    for p in now.work { if owner(now, p) is .None { out.push("record lost") } }
+    let litter = false
+    for d in now.dirs { if (try std.text.split_once(d, "/w/")) is .Ok(p) { litter = litter || gw.state.find(now.records, p.after) is .None } }
+    for b in now.branches { litter = litter || (b.name != "kept" && !recorded_branch(now, b)) }
+    if litter && !out.contains("record lost") { out.push("litter") }
+    for b in before.branches { if b.name == "kept" && !now.branches.contains(b) { out.push("branch lost") } }
+    out
+}
+
+/// A world with `one` (api, web) and `two` (api), work in each worktree, and nothing armed.
+priv fn set_up() needs { gw.App, Lab } fails { gw.Error } {
+    try {
+        for d in ["/h/.grove", "/w", "/src/api", "/src/web", "/src/lib"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/h/.grove/config.toml", "repo_dirs = [\"/src\"]\nworkspace_dir = \"/w\"\n")?
+        gw.git.create_branch("/src/api", "kept", "main")?
+    } catch { std.sys.IoError { .. } => fail gw.Error { msg: "setup" }, gw.git.Failed { .. } => fail gw.Error { msg: "setup" } }
+    let first = perform(.Create { ws: 0, branch: 0, repos: [true, true, false] })
+    let second = perform(.Create { ws: 1, branch: 1, repos: [true, false, false] })
+    if first.len() + second.len() > 0 { fail gw.Error { msg: "setup: $first $second" } }
+    work()?
+}
+
+priv struct Run { before: Seen, after: Seen, healed: Seen, msg: str, struck: bool }
+
+/// Runs `c` in a world of its own with `f` armed, then `doctor --fix` with nothing going wrong.
+priv fn run(c: Cmd, f: Fault) -> Run needs { std.sys.Fs } fails { gw.Error } {
+    provide {
+        std.sys.MemFs, Lab.Mem, Breakable, FakeGit, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic, gw.log.Log.Off, gw.User.Of("/h", [], false, "gw"),
+    } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        set_up()?
+        if c is .Doctor {
+            // Something to repair: a workspace removed by hand, and trash nobody owns.
+            std.sys.Fs.remove_tree("/w/one") ?? ()
+            std.sys.Fs.make_dir_all("/w/.trash/old-1/api") ?? ()
+        }
+        let before = look()?
+        Lab.arm(f)
+        let msg = perform(c)
+        let struck = Lab.struck()
+        Lab.arm(.Never)
+        let after = look()?
+        let _ = gw.ops.repair()?
+        Run { before, after, healed: look()?, msg, struck }
+    }
+}
+
+priv const COMMANDS: [(str, Cmd); 7] = [
+    ("create", .Create { ws: 2, branch: 2, repos: [true, true, false] }),
+    ("create on a branch of the user's", .Create { ws: 2, branch: 4, repos: [true, true, false] }),
+    ("delete", .Delete { ws: 0 }),
+    ("rename", .Rename { ws: 0, to: 3 }),
+    ("add-repo", .Add { ws: 1, repos: [false, true, true] }),
+    ("remove-repo", .Remove { ws: 0, repos: [true, true, false] }),
+    ("doctor", .Doctor),
+]
+
+/// Whether the parts of the world a command answers for are the same.
+priv fn alike(a: Seen, b: Seen) -> bool {
+    if a.records.len() != b.records.len() { return false }
+    // Failed steps shift the clock, so `created_at` may differ.
+    for i in 0..a.records.len() {
+        if a.records[i].name != b.records[i].name || a.records[i].path != b.records[i].path || a.records[i].repos != b.records[i].repos { return false }
+    }
+    a.dirs == b.dirs && a.work == b.work
+}
+
+/// Breaks `c` at each step in turn, naming everything that can then be wrong once `doctor --fix` has run.
+priv fn found(label: str, c: Cmd, dying: bool, mut out: Vec<str>) -> u64 needs { std.sys.Fs } fails { gw.Error } {
+    let clean = run(c, .Never)?
+    if clean.msg.len() > 0 { out.push("$label does not work: ${clean.msg}") }
+    let how: str = if dying { "dies" } else { "fails" }
+    let at: u64 = 0
+    loop {
+        let r = run(c, if dying { .Dies { at } } else { .Fails { at } })?
+        if !r.struck { return at }
+        let wrong = problems(r.before, r.healed)
+        if !dying {
+            // A command that reports success did it all; one that reports failure changed nothing.
+            // Only remove-repo and doctor do what they can and report the rest.
+            let piecemeal = c is .Remove { .. } | .Doctor
+            if r.msg.len() == 0 && !alike(r.after, clean.after) { wrong.push("false success") }
+            if r.msg.len() > 0 && !piecemeal && !alike(r.after, r.before) { wrong.push("half done") }
+        }
+        for w in wrong { if !out.contains("$label $how: $w") { out.push("$label $how: $w") } }
+        at += 1
+    }
+}
+
+/// The ways left to end up with something wrong. A fix takes its line away; a new line is a regression.
+/// "litter" is a directory or branch nobody records. "not a worktree" is work in a directory git no
+/// longer knows. Grove takes the same steps in the same order, so it shares these.
+priv const KNOWN: [str; 12] = [
+    "create dies: litter",
+    "create on a branch of the user's dies: litter",
+    "delete fails: litter",
+    "delete dies: litter",
+    "rename fails: not a worktree",
+    "rename dies: record lost",
+    "rename dies: not a worktree",
+    "add-repo dies: litter",
+    "remove-repo fails: litter",
+    "remove-repo dies: litter",
+    "doctor fails: litter",
+    "doctor dies: litter",
+]
+
+test "a command broken at any step loses no work, except in the known ways" {
+    provide { std.sys.MemFs } {
+        let out: Vec<str> = []
+        let steps: u64 = 0
+        for c in COMMANDS { for dying in [false, true] { steps += found(c.0, c.1, dying, mut out)? } }
+        let want: Vec<str> = []
+        for k in KNOWN { want.push(k.clone()) }
+        out.sort()
+        want.sort()
+        assert std.text.join(out, "\n") == std.text.join(want, "\n")
+        // Fewer steps would mean the faults no longer reach the code.
+        assert steps > 100
+    }
+}
+
+test "each kind of loss is noticed" {
+    provide { std.sys.MemFs } {
+        let ok = run(COMMANDS[0].1, .Never)?.before
+        assert problems(ok, ok).len() == 0
+        let s = ok.clone(); s.work = []
+        assert problems(ok, s).contains("work lost")
+        let s = ok.clone(); s.records = []
+        assert problems(ok, s).contains("record lost")
+        let s = ok.clone(); s.trees = []
+        assert problems(ok, s).contains("not a worktree")
+        let s = ok.clone(); s.branches = []
+        assert problems(ok, s).contains("branch lost")
+        let s = ok.clone(); s.dirs.push("/w/new")
+        assert problems(ok, s).contains("litter")
+    }
+}
+
+/// The workspaces `one` and `uno` as the model in `ops_model_tests.blood` sees them. A file `id` tells
+/// whose files a directory holds; those of a workspace made during the test have none.
+priv fn shot(first: str) -> gw.ops_model.Shot needs { std.sys.Fs, gw.User } fails { gw.Error } {
+    let s = gw.ops_model.Shot { recorded: [0, 0], dir: [0, 0], trash: [0, 0, 0] }
+    let names: Vec<str> = ["one", "uno"]
+    for n in 0..2 {
+        if gw.state.find(gw.state.load("/h/.grove")?, names[n]) is .Some(w) { s.recorded[n] = if w.created_at == first { 1 } else { 2 } }
+        if there("/w/${names[n]}") { s.dir[n] = if there("/w/${names[n]}/id") { 1 } else { 2 } }
+        for item in gw.workspace.sorted_names("/w/.trash") {
+            if item.starts_with("${names[n]}-") {
+                let id: u64 = if there("/w/.trash/$item/id") { 1 } else { 2 }
+                s.trash[id] = n + 1
+            }
+        }
+    }
+    s
+}
+
+/// Runs `c` broken by `f` where only `one` exists, `gone` by hand or not. Says whether the fault
+/// struck, and fails the test when the model has no such outcome.
+priv fn as_modelled(c: Cmd, as_model: gw.ops_model.Command, gone: bool, f: Fault) -> bool needs { std.sys.Fs, std.test.Asserts } fails { gw.Error } {
+    provide {
+        std.sys.MemFs, Lab.Mem, Breakable, FakeGit, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic, gw.log.Log.Off, gw.User.Of("/h", [], false, "gw"),
+    } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        set_up()?
+        std.sys.write_text("/w/one/id", "") ?? ()
+        if gone { std.sys.Fs.remove_tree("/w/one") ?? () }
+        let first = gw.ops.recorded("one")?.created_at
+        let from = shot(first)?
+        Lab.arm(f)
+        let _ = perform(c)
+        let struck = Lab.struck()
+        Lab.arm(.Never)
+        let to = shot(first)?
+        if !gw.ops_model.ends(from, as_model).contains(to) { std.test.fail_msg("$c $f: the model never leaves records ${to.recorded[0]} ${to.recorded[1]}, directories ${to.dir[0]} ${to.dir[1]}, trash ${to.trash[1]} ${to.trash[2]}") }
+        struck
+    }
+}
+
+test "the code, broken at any step, ends where the model says it can" {
+    provide { std.sys.MemFs } {
+        for gone in [false, true] {
+            for dying in [false, true] {
+                for k in 0..4 {
+                    let at: u64 = 0
+                    loop {
+                        let f: Fault = if dying { .Dies { at } } else { .Fails { at } }
+                        let struck = match k {
+                            0 => as_modelled(.Create { ws: 3, branch: 3, repos: [true, true, false] }, .Create { n: 1 }, gone, f)?,
+                            1 => as_modelled(.Delete { ws: 0 }, .Delete { n: 0 }, gone, f)?,
+                            2 => as_modelled(.Rename { ws: 0, to: 3 }, .Rename { n: 0 }, gone, f)?,
+                            _ => as_modelled(.Doctor, .Doctor, gone, f)?,
+                        }
+                        if !struck { break }
+                        at += 1
+                    }
+                    assert at > 1
+                }
+            }
+        }
+    }
+}
+
+/// A workspace as the user believes it to be.
+@derive(Eq)
+priv struct Belief { ws: u64, branch: u64, repos: [bool; 3] }
+
+priv fn held(all: Vec<Belief>, ws: u64) -> Option<u64> {
+    for i in 0..all.len() { if all[i].ws == ws { return .Some(i) } }
+    .None
+}
+
+/// Updates the beliefs for a command that reported success.
+priv fn believe(mut all: Vec<Belief>, c: Cmd) {
+    match c {
+        .Create { ws, branch, repos } => all.push(Belief { ws, branch, repos }),
+        .Delete { ws } => all.retain({ b => b.ws != ws }),
+        .Rename { ws, to } => if held(all, ws) is .Some(i) { all[i].ws = to },
+        .Add { ws, repos } => if held(all, ws) is .Some(i) { for k in 0..3 { if repos[k] { all[i].repos[k] = true } } },
+        .Remove { ws, repos } => if held(all, ws) is .Some(i) { for k in 0..3 { if repos[k] { all[i].repos[k] = false } } },
+        .Doctor => {},
+    }
+}
+
+/// Whether records, work and branches are all as believed.
+priv fn agrees(all: Vec<Belief>, s: Seen) -> bool {
+    if s.records.len() != all.len() { return false }
+    let trees: u64 = 0
+    for b in all {
+        let .Some(w) = gw.state.find(s.records, PLACES[b.ws]) else { return false }
+        if w.branch != BRANCHES[b.branch] || w.repos.len() != chosen(b.repos).len() { return false }
+        for n in chosen(b.repos) {
+            trees += 1
+            if !s.work.contains("/w/${PLACES[b.ws]}/$n") { return false }
+            if !s.branches.contains(Branch { repo: "/src/$n", name: BRANCHES[b.branch].clone() }) { return false }
+        }
+    }
+    s.work.len() == trees && s.branches.contains(Branch { repo: "/src/api", name: "kept" })
+}
+
+priv fn some_repos(mut t: std.Tape) -> [bool; 3] {
+    let bits = t.uint_span(1, 7)
+    [bits % 2 == 1, bits / 2 % 2 == 1, bits / 4 == 1]
+}
+
+priv fn some_command(mut t: std.Tape) -> Cmd {
+    let ws = t.pick(4)
+    match t.pick(6) {
+        0 => .Create { ws, branch: t.pick(KEPT), repos: some_repos(mut t) },
+        1 => .Delete { ws },
+        2 => .Rename { ws, to: t.pick(4) },
+        3 => .Add { ws, repos: some_repos(mut t) },
+        4 => .Remove { ws, repos: some_repos(mut t) },
+        _ => .Doctor,
+    }
+}
+
+/// Runs up to twelve commands, a third of them with one step failing, and says whether the world
+/// ever differs from what the commands reported.
+priv fn story(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { gw.Error } {
+    provide {
+        std.sys.MemFs, Lab.Mem, Breakable, FakeGit, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Process.Test,
+        std.tasks.Tasks.Deterministic, gw.log.Log.Off, gw.User.Of("/h", [], false, "gw"),
+    } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        set_up()?
+        let all: Vec<Belief> = [Belief { ws: 0, branch: 0, repos: [true, true, false] }, Belief { ws: 1, branch: 1, repos: [true, false, false] }]
+        for _ in 0..t.uint_span(1, 12) {
+            let c = some_command(mut t)
+            let f: Fault = if t.pick(3) == 2 { .Fails { at: t.pick(24) } } else { .Never }
+            Lab.arm(f)
+            let msg = perform(c)
+            Lab.arm(.Never)
+            t.show("$c", "$f $msg")
+            if msg.len() == 0 { believe(mut all, c) }
+            // Only new worktrees get work, so any that lost theirs stay without.
+            if msg.len() == 0 && c is .Create { .. } | .Add { .. } { work()? }
+            // What a failed remove-repo did manage is seen, not reported.
+            if msg.len() > 0 && c is .Remove { ws, .. } && held(all, ws) is .Some(i) {
+                let s = look()?
+                for k in 0..3 { if !s.work.contains("/w/${PLACES[ws]}/${REPOS[k]}") { all[i].repos[k] = false } }
+                let _ = gw.ops.repair()?
+            }
+            if !agrees(all, look()?) { return false }
+        }
+        true
+    }
+}
+
+test "any run of commands leaves what the commands reported" (seed: u64) {
+    provide { std.sys.MemFs } {
+        verify.property(name: "stories", seed: seed, trials: 200) { mut t => story(mut t) ?? false }
+    }
+}

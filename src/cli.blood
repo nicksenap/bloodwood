@@ -204,7 +204,7 @@ pub fn complete(me: str, cmds: Vec<Command>, typed: Vec<str>) -> Wanted {
         if !word.starts_with("-") { args.push(word); continue }
         if takes_next(flags, word) {
             if i == rest.len() {
-                let f = if word.starts_with("--") { by_name(flags, word[2..word.len()]) } else { by_short(flags, word[word.len() - 1..word.len()]) }
+                let f = if word.starts_with("--") { by_name(flags, word[2..word.len()]) } else { by_short(flags, last_letter(word)) }
                 return .Value { path, flag: if f is .Some(x) { x.name.clone() } else { "?" }, args }
             }
             i += 1
@@ -229,9 +229,12 @@ pub fn complete(me: str, cmds: Vec<Command>, typed: Vec<str>) -> Wanted {
     if group { words.sort(); .Words(words) } else { .Value { path, flag: "", args } }
 }
 
+/// The last byte of `word` as a character. No flag matches part of a longer one.
+priv fn last_letter(word: str) -> str { std.text.from_scalar(word.byte(word.len() - 1).to_u32()) }
+
 priv fn takes_next(flags: Vec<Flag>, word: str) -> bool {
     if word.contains("=") { return false }
-    let found = if word.starts_with("--") { by_name(flags, word[2..word.len()]) } else { by_short(flags, word[word.len() - 1..word.len()]) }
+    let found = if word.starts_with("--") { by_name(flags, word[2..word.len()]) } else { by_short(flags, last_letter(word)) }
     if found is .Some(f) { !(f.kind is .Bool) } else { true }
 }
 
@@ -278,7 +281,8 @@ pub fn parse(me: str, cmds: Vec<Command>, argv: Vec<str>) -> Outcome fails { Usa
         if word.starts_with("-") && word.len() > 1 {
             let j: u64 = 1
             while j < word.len() {
-                let c = word[j..j + 1].clone()
+                // Go reads one byte here, and shows it as a character of its own.
+                let c = std.text.from_scalar(word.byte(j).to_u32())
                 let .Some(f) = by_short(flags, c) else { fail Usage { msg: "unknown shorthand flag: '$c' in -${word[j..word.len()]}" } }
                 j += 1
                 let value: str = "true"

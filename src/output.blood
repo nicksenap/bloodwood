@@ -86,13 +86,13 @@ pub fn table(headers: Vec<str>, rows: Vec<Vec<str>>, width: u64) -> str {
     for r in rows { all.push(r.clone()) }
     let natural: Vec<u64> = [0 for _ in headers]
     for r in all { for i in 0..r.len() { natural[i] = std.num.max(natural[i], cells(r[i])) } }
-    let total: u64 = (headers.len() - 1) * 2
-    for w in natural { total += w }
+    // The last column is not padded; the others are at least three wide plus a gap of three.
+    let total: u64 = 0
+    for i in 0..natural.len() { total += if i + 1 == natural.len() { natural[i] } else { std.num.max(natural[i] + 3, 6) } }
     let out: str = ""
     if width == 0 || total <= width {
         for r in all {
             for i in 0..r.len() {
-                // The last column is not padded; the others are at least three wide plus a gap of three.
                 if i + 1 == r.len() { out.push(r[i]) } else { pad(mut out, r[i], std.num.max(natural[i] + 3, 6)) }
             }
             out.push("\n")
