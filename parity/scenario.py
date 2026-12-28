@@ -4,7 +4,7 @@ every step's output plus what is left on disk: state, config, stats, branches, w
 
     scenario.py GO_GW BLOOD_GW
 """
-import json, os, pty, re, select, shutil, subprocess, sys, tempfile, time
+import json, os, pty, re, select, shutil, subprocess, sys, tempfile, termios, time
 
 go, blood = map(os.path.abspath, sys.argv[1:3])
 base = os.path.realpath(tempfile.mkdtemp(prefix="gw-scenario-"))
@@ -46,7 +46,10 @@ class World:
     def type(self, *args, keys=(), cwd=home):
         """Runs in a terminal, pressing `keys`; compares the final screen text and exit code."""
         pid, fd = pty.fork()
-        if pid == 0: os.chdir(cwd); os.execve(self.gw, [self.gw, *args], self.env)
+        if pid == 0:
+            # Keys typed while no program reads them would be echoed at a random place in its output.
+            mode = termios.tcgetattr(0); mode[3] &= ~termios.ECHO; termios.tcsetattr(0, termios.TCSANOW, mode)
+            os.chdir(cwd); os.execve(self.gw, [self.gw, *args], self.env)
         out = b""
         def drain(t):
             nonlocal out
@@ -194,9 +197,7 @@ def broken(w):
 
 stories = [lifecycle, cloning, rollback, tracking, syncing, hooks, pruning, settings, menus, broken]
 only = sys.argv[3:]
-bad = total = expected = 0
-# The Go gw never sees the alphabetically last branch: trimming git's output eats that line's fields.
-known = {"prune branches", "prune branches -j --gone", "prune branches --gone --fetch --yes", "disk after prune branches"}
+bad = total = 0
 for story in stories:
     if only and story.__name__ not in only: continue
     logs = []
@@ -206,7 +207,6 @@ for story in stories:
     for (name, a), (_, b) in zip(*logs):
         total += 1
         if a == b: continue
-        if name in known: expected += 1; continue
         diffs += 1; print(f"\nDIFF {story.__name__}: {name}")
         if isinstance(a, dict):
             for k in a:
@@ -214,5 +214,5 @@ for story in stories:
         else: print(f"    go    {a!r}\n    blood {b!r}")
     if len(logs[0]) != len(logs[1]): diffs += 1; print(f"DIFF {story.__name__}: different number of steps")
     bad += diffs; print(f"{story.__name__}: {len(logs[0]) - diffs}/{len(logs[0])} steps identical", flush=True)
-print(f"\n{total - bad - expected}/{total} steps identical, {expected} differ because of a known Go bug")
+print(f"\n{total - bad}/{total} steps identical")
 shutil.rmtree(base); sys.exit(bad > 0)

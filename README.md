@@ -9,9 +9,10 @@ real workspaces.
 
 ## Build
 
-Needs Blood v0.0.25 and Clang 16 or newer. Only tested on macOS with Apple Silicon.
+Needs Blood v0.0.25 and Clang 16 or newer. Tested on macOS (Apple Silicon) and Linux (x86-64).
 
 ```sh
+blood pkg fetch
 blood build -o build/bwd
 ./build/bwd --help
 ```
@@ -29,7 +30,7 @@ Plugins are shared with Grove and keep their `gw-<name>` names.
 
 `./run.sh` needs Go, Python 3 and a Grove checkout in `../grove` (or `GO_REPO`). It runs:
 
-- the Blood unit tests
+- the Blood unit tests, including a model of how `create`, `delete`, `rename` and `doctor --fix` interact
 - Grove's own Go e2e suite, against the Blood binary
 - `parity/scenario.py`: the same steps with both programs, comparing output and what is left on disk
 - `parity/parity.py`: read-only commands in every format, and timings with `--bench`
@@ -37,7 +38,20 @@ Plugins are shared with Grove and keep their `gw-<name>` names.
 Those tests expect a program called `gw`, so `run.sh` runs `bwd` through an alias of that name. Run as
 `gw`, it calls itself `gw` in help and messages.
 
-All of it runs in temporary home directories.
+All of it runs in temporary home directories. CI runs `./run.sh` on Linux and macOS.
+
+### The model
+
+`src/ops_model_tests.blood` uses Blood's `verify` package to check every state two processes can reach
+when git or disk steps fail and either process can die at any step. It checks the design, not the code.
+It found three ways to lose a workspace, all shared with the Go version and not fixed yet:
+
+- `rename` is killed between saving the new name and moving the directory. `doctor --fix` then drops
+  the record. The files stay on disk, but `bwd` no longer knows them.
+- `delete` is killed after moving the files to `.trash`, and a later `rename` of that workspace is
+  killed too. `doctor --fix` then drops the record and deletes the files.
+- `doctor --fix` looks through `.trash` without the lock, so it can delete files that a failing
+  `delete` in another process is about to put back.
 
 ## Timings
 
