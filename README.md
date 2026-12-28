@@ -28,9 +28,9 @@ Plugins are shared with Grove and keep their `gw-<name>` names.
 
 ## How it is checked
 
-`./run.sh` needs Go and a Grove checkout in `../grove` (or `GO_REPO`). It runs the Blood tests, then
-Grove's own Go e2e suite against the Blood binary. CI runs it on Linux and macOS. Everything happens in
-memory or in temporary home directories.
+`./run.sh` needs Go and a Grove checkout in `../grove` (or `GO_REPO`). It runs the Blood tests, fuzzes
+for a minute, then runs Grove's own Go e2e suite against the Blood binary. CI runs it on Linux and
+macOS. Everything happens in memory or in temporary home directories.
 
 Grove's tests expect a program called `gw`, so `run.sh` runs `bwd` through an alias of that name. Run as
 `gw`, it calls itself `gw` in help and messages.
@@ -47,8 +47,11 @@ Besides ordinary unit tests, the Blood tests are:
   can reach.
 - `src/property_tests.blood`: rules for any input, such as files reading back as written, hook values
   staying one shell word, and passwords staying out of the log.
+- `src/fuzz_tests.blood`: what `bwd` reads but does not write itself, such as config files, plugin
+  archives, command lines and key presses. The fuzzer keeps inputs that reach new code and builds on them.
+  To fuzz each target for longer: `FUZZ=300s ./run.sh`, or `blood test src/fuzz_tests.blood --fuzz 300s`.
 
-The random tests use the same seeds each time. To try others: `blood test --seeds 1000:300`.
+The property tests use the same seeds each time. To try others: `blood test --seeds 1000:300`.
 
 ### Known ways to lose work
 

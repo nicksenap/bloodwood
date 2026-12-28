@@ -1,4 +1,5 @@
 /// Rules that hold for every input, tried on random ones. A failure is shrunk to a small input.
+/// `fuzz_tests.blood` covers what comes from outside, such as files people edit.
 namespace gw.properties
 
 /// Text with what quoting, URLs and tables trip over well represented.
@@ -19,7 +20,7 @@ priv fn word(mut t: std.Tape) -> str {
 priv fn words(mut t: std.Tape, max: u64) -> Vec<str> { [text(mut t) for _ in 0..t.pick(max + 1)] }
 
 test "any config survives being written and read back" (seed: u64) {
-    verify.property(seed: seed, trials: 300) { mut t =>
+    verify.property(seed: seed, trials: 300, shrink_replays: 2000) { mut t =>
         let cfg = gw.models.Config { repo_dirs: words(mut t, 3), workspace_dir: text(mut t), state_dir: text(mut t), repos_dir: text(mut t) }
         // Names are numbered to be different and already in order.
         for i in 0..t.pick(4) { cfg.presets.push(gw.models.Preset { name: "$i${word(mut t)}", repos: words(mut t, 3) }) }
@@ -37,7 +38,7 @@ test "any config survives being written and read back" (seed: u64) {
 
 test "any state survives being saved and loaded" (seed: u64) {
     provide { std.sys.MemFs, gw.User.Of("/h", [], false, "gw") } {
-        verify.property(seed: seed, trials: 300) { mut t =>
+        verify.property(seed: seed, trials: 300, shrink_replays: 2000) { mut t =>
             let all: Vec<gw.models.Workspace> = []
             for _ in 0..t.pick(4) {
                 let w = gw.models.Workspace { name: text(mut t), path: text(mut t), branch: text(mut t), created_at: text(mut t), repos: [] }
@@ -50,24 +51,8 @@ test "any state survives being saved and loaded" (seed: u64) {
                 if t.bool() { w.source = .Some(gw.models.Source { provider: text(mut t), url: text(mut t), r#ref: text(mut t), title: text(mut t) }) }
                 all.push(w)
             }
+            t.show("state", std.json.encode(all))
             (try gw.state.save("/h/.grove", all)) is .Ok(_) && (try gw.state.load("/h/.grove")) is .Ok(back) && back == all
-        }
-    }
-}
-
-test "broken files are errors, not crashes" (seed: u64) {
-    provide { gw.User.Of("/h", [], false, "gw") } {
-        verify.property(seed: seed, trials: 500) { mut t =>
-            let parts: Vec<str> = ["[", "]", "{", "}", "\"", ",", ":", "=", "null", "1", "[hooks]\n", "[presets.a]\n", "repos", "repo_dirs", "\"name\"", "\n", "'''", "\\u"]
-            let s: str = ""
-            for _ in 0..t.pick(12) { if t.pick(4) == 0 { s.push(text(mut t)) } else { s.push(parts[t.pick(parts.len())]) } }
-            t.show("file", s)
-            let _ = try gw.config.parse(s)
-            let _ = try gw.config.parse_repo(s, "x")
-            let _ = try gw.state.decode(s, "x")
-            let _ = try gw.plugin.extract(t.bytes(40), "gw-x")
-            let _ = gw.picker.decode(t.bytes(6))
-            true
         }
     }
 }
@@ -88,8 +73,10 @@ priv fn unquoted(s: str) -> Option<str> {
 }
 
 test "a hook value is always one shell word, whatever is in it" (seed: u64) {
-    verify.property(seed: seed, trials: 500) { mut t =>
+    verify.property(seed: seed, trials: 500, shrink_replays: 2000) { mut t =>
         let v = gw.hooks.Vars { name: "x${text(mut t)}", path: "x${text(mut t)}", branch: "x${text(mut t)}" }
+        let shown: Vec<str> = [v.name.clone(), v.path.clone(), v.branch.clone()]
+        t.show("name, path, branch", std.json.encode(shown))
         let got = gw.hooks.expand("{name}\u{0}{path}\u{0}{branch}", v).split("\u{0}")
         // `text` may itself hold a NUL, which no path or branch can.
         t.assume(got.len() == 3)
@@ -98,7 +85,7 @@ test "a hook value is always one shell word, whatever is in it" (seed: u64) {
 }
 
 test "a password in a URL never reaches the log" (seed: u64) {
-    verify.property(seed: seed, trials: 300) { mut t =>
+    verify.property(seed: seed, trials: 300, shrink_replays: 2000) { mut t =>
         let secret = "S3CRET${word(mut t)}"
         let user: str = if t.bool() { "${word(mut t)}:" } else { "" }
         let line = "${text(mut t)} https://$user$secret@${word(mut t)}/x ${text(mut t)}"
@@ -108,7 +95,7 @@ test "a password in a URL never reaches the log" (seed: u64) {
 }
 
 test "a table never overflows a terminal with room for its columns" (seed: u64) {
-    verify.property(seed: seed, trials: 400) { mut t =>
+    verify.property(seed: seed, trials: 400, shrink_replays: 2000) { mut t =>
         let columns = t.uint_span(1, 5)
         let row: Vec<str> = ["Head" for _ in 0..columns]
         let rows: Vec<Vec<str>> = []
@@ -144,16 +131,17 @@ priv fn read_tsv(s: str) -> Vec<Vec<str>> {
 }
 
 test "tsv reads back as it was" (seed: u64) {
-    verify.property(seed: seed, trials: 300) { mut t =>
+    verify.property(seed: seed, trials: 300, shrink_replays: 2000) { mut t =>
         let columns = t.uint_span(1, 4)
         let rows: Vec<Vec<str>> = []
         for _ in 0..t.pick(4) { rows.push([text(mut t) for _ in 0..columns]) }
+        t.show("rows", std.json.encode(rows))
         read_tsv(gw.output.tsv(rows)) == rows
     }
 }
 
 test "any command line is run, helped with or refused" (seed: u64) {
-    verify.property(seed: seed, trials: 500) { mut t =>
+    verify.property(seed: seed, trials: 500, shrink_replays: 2000) { mut t =>
         let known: Vec<str> = ["ws", "list", "status", "create", "preset", "add", "delete", "-", "--", "-r", "--repos", "--repos=a,b", "-b", "-j", "-jo", "-o", "--output=", "--json=false", "-h", "--help", "help", "-n", "--min-age", "prune"]
         let argv: Vec<str> = []
         for _ in 0..t.pick(7) { argv.push(if t.pick(4) == 0 { text(mut t) } else { known[t.pick(known.len())].clone() }) }
@@ -169,7 +157,7 @@ test "any command line is run, helped with or refused" (seed: u64) {
 test "only what is in .trash can be unlinked, however the path is spelled" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Clock.Test } {
         for d in ["/w/.trash/a-1/x", "/w/keep/.git", "/keep"] { std.sys.Fs.make_dir_all(d)? }
-        verify.property(seed: seed, trials: 500) { mut t =>
+        verify.property(seed: seed, trials: 500, shrink_replays: 2000) { mut t =>
             let parts: Vec<str> = ["..", ".", "", "w", "keep", ".trash", "a-1", "x", ".git"]
             let path: str = "/"
             for _ in 0..t.pick(8) { path.push("/${parts[t.pick(parts.len())]}") }
@@ -182,10 +170,11 @@ test "only what is in .trash can be unlinked, however the path is spelled" (seed
 
 test "every spelling of a remote is the same repository" (seed: u64) {
     provide { std.sys.MemFs } {
-        verify.property(seed: seed, trials: 300) { mut t =>
+        verify.property(seed: seed, trials: 300, shrink_replays: 2000) { mut t =>
             let host = "${word(mut t)}.com"
             let path = "${word(mut t)}/${word(mut t)}"
             let id = gw.git.identity("https://$host/$path")
+            t.show("remote", "$host/$path")
             let same: Vec<str> = ["git@$host:$path.git", "ssh://git@$host/$path", "https://u:p@${std.text.upper(host)}/$path.git", " https://$host/$path/ "]
             for s in same { if gw.git.identity(s) != id { t.show("url", s); return false } }
             id.len() > 0 && gw.git.identity("https://$host/${path}x") != id
@@ -194,7 +183,7 @@ test "every spelling of a remote is the same repository" (seed: u64) {
 }
 
 test "times and ages never overflow" (seed: u64) {
-    verify.property(seed: seed, trials: 500) { mut t =>
+    verify.property(seed: seed, trials: 500, shrink_replays: 2000) { mut t =>
         let units: Vec<str> = ["", "h", "d", "w", "ms", "m", "s", "."]
         let n = "${t.draw<u64>()}${units[t.pick(units.len())]}"
         t.show("age", n)

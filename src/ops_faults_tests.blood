@@ -552,6 +552,6 @@ priv fn story(mut t: std.Tape) -> bool needs { std.sys.Fs } fails { gw.Error } {
 
 test "any run of commands leaves what the commands reported" (seed: u64) {
     provide { std.sys.MemFs } {
-        verify.property(name: "stories", seed: seed, trials: 200) { mut t => story(mut t) ?? false }
+        verify.property(name: "stories", seed: seed, trials: 200, shrink_replays: 2000) { mut t => story(mut t) ?? false }
     }
 }
