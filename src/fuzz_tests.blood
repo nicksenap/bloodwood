@@ -1,0 +1,240 @@
+/// Tests for `blood test src/fuzz_tests.blood --fuzz 30s`, which keeps the inputs that reach new code
+/// and builds on them. A plain `blood test` tries each on a few seeds only.
+///
+/// They cover what `gw` reads but does not write itself: files people edit, archives from the network,
+/// command lines and key presses. Each states what must be true of anything `gw` accepts.
+namespace gw.fuzz
+
+/// A text made of `parts` and, now and then, anything at all.
+priv fn from(mut t: std.Tape, parts: Vec<str>, most: u64) -> str {
+    let out: str = ""
+    for _ in 0..t.pick(most + 1) { if t.pick(5) == 0 { out.push(t.utf8(6)) } else { out.push(parts[t.pick(parts.len())]) } }
+    out
+}
+
+/// `cfg` in the order it is written in.
+priv fn in_order(cfg: gw.models.Config) -> gw.models.Config {
+    let c = cfg.clone()
+    c.presets.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    c.hooks.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    c
+}
+
+/// A quoted string, in a spelling both TOML and JSON read.
+priv fn quoted(mut t: std.Tape) -> str {
+    let bits: Vec<str> = ["a", "b", "/", " ", "\\n", "\\t", "\\\"", "\\\\", "\\u00e9", "\\u0001", "\\u007f", "\\u2028", "<", "&", "'", "#", "=", "{name}", "漢"]
+    let out: str = "\""
+    for _ in 0..t.pick(4) { out.push(bits[t.pick(bits.len())]) }
+    out.push("\"")
+    out
+}
+
+priv fn list_of(mut t: std.Tape) -> str {
+    let items: Vec<str> = [quoted(mut t) for _ in 0..t.pick(4)]
+    "[${std.text.join(items, ", ")}]"
+}
+
+/// `text`, damaged in one place about a quarter of the time. Random text alone hardly ever loads, so
+/// it would leave most of the code untried.
+priv fn worn(mut t: std.Tape, text: str) -> str {
+    if t.pick(4) != 3 { return text.clone() }
+    let at = text.floor_char_boundary(t.pick(text.len() + 1))
+    let to = text.floor_char_boundary(std.num.min(text.len(), at + t.pick(6)))
+    let junk = from(mut t, ["[", "]", "{", "}", "\"", "'", ",", ":", "=", "\n", "\\", "null", "1", "[[a]]\n", "\"\"\"", "\\ud800"], 3)
+    "${text[0..at]}$junk${text[std.num.max(at, to)..text.len()]}"
+}
+
+/// A line `key = value`, or nothing.
+priv fn maybe(mut t: std.Tape, mut out: str, key: str, value: str) { if t.bool() { out.push("$key = $value\n") } }
+
+test "a config that loads is not changed by saving it" (seed: u64, mut t: std.Tape) {
+    let text: str = ""
+    maybe(mut t, mut text, "repo_dirs", list_of(mut t))
+    for k in ["workspace_dir", "state_dir", "repos_dir"] { maybe(mut t, mut text, k, quoted(mut t)) }
+    if t.bool() { text.push("[presets]\n") }
+    for i in 0..t.pick(3) { text.push("[presets.p${9 - i}]\n"); maybe(mut t, mut text, "repos", list_of(mut t)) }
+    // Hooks are a bare command or a table, and their names can need quotes.
+    if t.bool() { text.push("[hooks]\n") } else { text.push("[later]\n") }
+    let count = t.pick(3)
+    for i in 0..count { maybe(mut t, mut text, "h${9 - i}", quoted(mut t)) }
+    for i in 0..t.pick(3) {
+        text.push("[hooks.${if t.bool() { "\"é $i\"" } else { "post_$i" }}]\n")
+        for k in ["command", "description", "timeout", "on_failure"] { maybe(mut t, mut text, k, quoted(mut t)) }
+        maybe(mut t, mut text, "stream", if t.bool() { "true" } else { "false" })
+    }
+    let file = worn(mut t, text)
+    t.show("file", file)
+    if (try gw.config.parse(file)) is .Ok(cfg) {
+        let saved = gw.config.render(cfg)
+        t.show("saved", saved)
+        assert (try gw.config.parse(saved)) is .Ok(back) && back == in_order(cfg)
+    } else { assert file != text }
+}
+
+test "a repo's own config gives each key its own value" (seed: u64, mut t: std.Tape) {
+    let keys: Vec<str> = ["base_branch", "pre_sync", "post_sync", "teardown"]
+    let want: Vec<str> = []
+    let text: str = ""
+    for k in keys {
+        let there = t.bool()
+        want.push(if there { "v-$k" } else { "" })
+        if there { text.push("$k = \"v-$k\"\n") }
+    }
+    // One command may be written without a list.
+    let commands: Vec<str> = []
+    match t.pick(3) {
+        0 => {},
+        1 => { commands.push("one"); text.push("setup = 'one'\n") },
+        _ => { for i in 0..t.pick(3) { commands.push("c$i") }; text.push("setup = ${std.json.encode(commands)}\n") },
+    }
+    if t.bool() { text.push("[run]\nbase_branch = 1\n") }
+    let file = worn(mut t, text)
+    t.show("file", file)
+    let read = try gw.config.parse_repo(file, "x")
+    if file == text {
+        assert read is .Ok(c) && c.base_branch == want[0] && c.pre_sync == want[1] && c.post_sync == want[2] && c.teardown == want[3] && c.setup == commands
+    }
+}
+
+/// A JSON object with some of `keys`, and the value each should be read as.
+priv struct Object { text: str, values: Vec<str> }
+
+priv fn object(mut t: std.Tape, keys: Vec<str>, more: str) -> Object {
+    let fields: Vec<str> = []
+    let values: Vec<str> = []
+    for k in keys {
+        let there = t.pick(4) > 0
+        let value: str = if there { quoted(mut t) } else { "\"\"" }
+        if there { fields.push("\"$k\": $value") }
+        values.push(std.json.decode<str>(value) ?? "unreadable")
+    }
+    if more.len() > 0 { fields.push(more.clone()) }
+    if t.pick(4) == 3 { fields.push("\"later\": [1, null, {}]") }
+    Object { text: "{${std.text.join(fields, ", ")}}", values }
+}
+
+test "a state file is read as written, and not changed by saving it" (seed: u64, mut t: std.Tape) {
+    let want: Vec<gw.models.Workspace> = []
+    let texts: Vec<str> = []
+    for _ in 0..t.pick(3) {
+        let repos: Vec<gw.models.RepoWorktree> = []
+        let parts: Vec<str> = []
+        for _ in 0..t.pick(3) {
+            let keep = t.bool()
+            let o = object(mut t, ["repo_name", "source_repo", "worktree_path", "branch"], if keep { "\"preserve_branch\": true" } else { "" })
+            parts.push(o.text.clone())
+            repos.push(gw.models.RepoWorktree {
+                repo_name: o.values[0].clone(), source_repo: o.values[1].clone(), worktree_path: o.values[2].clone(), branch: o.values[3].clone(),
+                preserve_branch: if keep { .Some(true) } else { .None },
+            })
+        }
+        // Go writes an empty list as `null`.
+        let more = "\"repos\": ${if parts.len() == 0 && t.bool() { "null" } else { "[${std.text.join(parts, ", ")}]" }}"
+        let source: Option<gw.models.Source> = .None
+        if t.bool() {
+            let o = object(mut t, ["provider", "url", "ref", "title"], "")
+            more.push(", \"source\": ${o.text}")
+            source = .Some(gw.models.Source { provider: o.values[0].clone(), url: o.values[1].clone(), r#ref: o.values[2].clone(), title: o.values[3].clone() })
+        }
+        let o = object(mut t, ["name", "path", "branch", "created_at"], more)
+        texts.push(o.text.clone())
+        want.push(gw.models.Workspace { name: o.values[0].clone(), path: o.values[1].clone(), branch: o.values[2].clone(), created_at: o.values[3].clone(), repos, source })
+    }
+    let text = "[${std.text.join(texts, ",\n")}]"
+    let file = worn(mut t, text)
+    t.show("file", file)
+    provide { std.sys.MemFs, gw.User.Of("/h", [], false, "gw") } {
+        let read = try gw.state.decode(file, "s")
+        if file == text { assert read is .Ok(got) && got == want }
+        if read is .Ok(got) {
+            assert (try gw.state.save("/h/.grove", got)) is .Ok(_)
+            assert (try gw.state.load("/h/.grove")) is .Ok(back) && back == got
+        }
+    }
+}
+
+/// Makes the checksum of the tar header at `at` right again, so damage reaches past that check.
+priv fn seal(mut tar: Vec<u8>, at: u64) {
+    for i in 148..156 { tar[at + i] = ' ' }
+    let sum: u64 = 0
+    for i in 0..512 { sum += tar[at + i].to_u64() }
+    for k in 0..6 { tar[at + 153 - k] = (sum % 8 + 48).to_u8(); sum /= 8 }
+    tar[at + 154] = 0
+}
+
+test "a plugin archive gives the very file asked for, and a damaged one is no crash" (seed: u64, mut t: std.Tape) {
+    let names: Vec<str> = ["gw-x", "bin/gw-x", "./gw-x", "gw-xy", "gw-x/readme", "README.md"]
+    let out: Vec<u8> = []
+    let heads: Vec<u64> = []
+    let want: Option<Vec<u8>> = .None
+    let w = tar.Writer.new()
+    for _ in 0..t.pick(4) {
+        let name = names[t.pick(names.len())].clone()
+        let data = t.bytes(600)
+        heads.push(out.len())
+        w.begin_entry(tar.Header.file(name, data.len()), mut out)?
+        w.write_data(data, mut out)?
+        w.end_entry(mut out)?
+        if want is .None && gw.workspace.base(name) == "gw-x" { want = .Some(data.clone()) }
+    }
+    tar.Writer.finish(move w, mut out)?
+    let whole = try gw.plugin.extract(std.compress.gzip.compress(out), "gw-x")
+    match want {
+        .Some(data) => assert whole is .Ok(got) && got == data,
+        .None => assert whole is .Err(_),
+    }
+    for _ in 0..t.uint_span(1, 4) {
+        let at = if heads.len() > 0 && t.bool() { heads[t.pick(heads.len())] + t.pick(512) } else { t.pick(out.len()) }
+        out[at] = t.pick(256).to_u8()
+    }
+    for h in heads { seal(mut out, h) }
+    let _ = try gw.plugin.extract(std.compress.gzip.compress(out), "gw-x")
+    let packed = std.compress.gzip.compress(out)
+    packed[t.pick(packed.len())] = t.pick(256).to_u8()
+    let _ = try gw.plugin.extract(packed, "gw-x")
+}
+
+test "a command line is run, helped with or refused" (seed: u64, mut t: std.Tape) {
+    let argv: Vec<str> = []
+    let cmds = gw.commands("gw")
+    for _ in 0..t.pick(8) {
+        let word: str = match t.pick(4) {
+            0 => cmds[t.pick(cmds.len())].path.clone(),
+            1 => { let c = t.pick(cmds.len()); if cmds[c].flags.len() > 0 { "--${cmds[c].flags[t.pick(cmds[c].flags.len())].name}" } else { "--help" } },
+            _ => from(mut t, ["-", "--", "=", ",", "-r", "-b", "-j", "-o", "-n", "-h", "x", "true", "false", "json", "7d", "help"], 4),
+        }
+        // Commands like `ws show` are two words.
+        for part in word.split(" ") { argv.push(part.clone()) }
+    }
+    t.show("argv", std.text.join(argv, " | "))
+    let _ = gw.cli.complete("gw", cmds, argv)
+    if (try gw.cli.parse("gw", cmds, argv)) is .Ok(.Run(p)) {
+        // Operands are never made up, and flags never pass for them unless after `--`.
+        for a in p.args {
+            assert argv.contains(a)
+            assert !a.starts_with("-") || a == "-" || argv.contains("--")
+        }
+    }
+}
+
+test "no key press breaks a menu or loses its cursor" (seed: u64, mut t: std.Tape) {
+    let choices: Vec<str> = [t.utf8(3) for _ in 0..t.pick(12)]
+    let tabs: Vec<gw.picker.Tab> = [gw.picker.Tab { title: "a", choices: choices.clone(), multi: t.bool() }]
+    let tabbed = t.bool()
+    if tabbed { tabs.push(gw.picker.Tab { title: "b", choices: [t.utf8(3) for _ in 0..t.pick(4)], multi: t.bool() }) }
+    let offered: Vec<str> = []
+    for tab in tabs { for c in tab.choices { offered.push(c.clone()) } }
+    let m = gw.picker.Menu.new("?", tabs, tabbed)
+    let keys: Vec<Vec<u8>> = [[13], [27], [9], [32], [127], [27, 91, 65], [27, 91, 66], [27, 91, 67], [27, 91, 68], [27, 91, 70], [27, 91, 72], [27, 91, 53, 126], [27, 91, 54, 126], [47], [104], [108], [106], [107]]
+    for _ in 0..t.pick(24) {
+        m.resize(t.pick(30))
+        let burst = if t.pick(4) == 0 { t.bytes(5) } else { keys[t.pick(keys.len())].clone() }
+        match m.press(gw.picker.decode(burst.view_of())) {
+            .Stay => {},
+            .Cancel => return,
+            .Done(got) => { for g in got { assert offered.contains(g) }; return },
+        }
+        let seen = m.view()
+        assert seen.contains("❯") || seen.contains("(no matches)")
+    }
+}
